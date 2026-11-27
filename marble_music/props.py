@@ -45,6 +45,11 @@ CAMERAS = [
     ("STATIC", "Static", "Fixed camera"),
     ("NONE", "None", "Do not create a camera"),
 ]
+LADDER_SHAPES = [
+    ("ZIGZAG", "Zigzag Ladder", "Platforms alternate left and right, so the marble zigzags straight down "
+                                "(fast runs skip sideways instead: turning needs time)"),
+    ("STAIRS", "Switchback Stairs", "The marble skips down a staircase and turns back at the sides"),
+]
 FPS = [
     ("60", "60 fps", "Smooth fast marbles"),
     ("30", "30 fps", "Half the render time"),
@@ -138,7 +143,12 @@ class MM_Settings(bpy.types.PropertyGroup):
     gravity: FloatProperty(name="Gravity", default=9.81, min=0.5, max=50.0, unit="ACCELERATION")
     ball_radius: FloatProperty(name="Marble Size", default=0.085, min=0.01, max=0.5, unit="LENGTH")
     restitution: FloatProperty(name="Bounciness", default=0.6, min=0.0, max=1.0,
-                               description="How high a marble bounces off its last key before falling away")
+                               description="How high a marble bounces off its last key before falling away "
+                                           "(Ladder: the preferred bounciness of the platforms)")
+    ladder_shape: EnumProperty(name="Shape", items=LADDER_SHAPES, default="ZIGZAG",
+                               description="Ladder: how the platforms are arranged")
+    ladder_merge: FloatProperty(name="Chord Window", default=0.06, min=0.02, max=0.25, unit="TIME_ABSOLUTE",
+                                description="Ladder: notes this close together share one bounce")
     min_gap: FloatProperty(name="Shortest Hop", default=0.12, min=0.05, max=2.0, unit="TIME_ABSOLUTE",
                            description="Bounce Chain: notes closer than this go to another marble")
     max_gap: FloatProperty(name="Longest Hop", default=1.5, min=0.2, max=8.0, unit="TIME_ABSOLUTE",

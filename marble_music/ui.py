@@ -86,6 +86,13 @@ class MM_PT_instrument(_SubPanel, bpy.types.Panel):
     def draw(self, context):
         layout, s = self.setup(context)
         glass = s.style == "GLASS_KEYS"
+        if s.style == "LADDER":
+            layout.label(text="A platform wherever the marble lands", icon="INFO")
+            layout.prop(s, "ladder_shape")
+            layout.prop(s, "color_mode")
+            if s.color_mode == "SINGLE":
+                layout.prop(s, "key_color")
+            return
         if glass:
             layout.label(text="Smoked-glass plates on a wall", icon="INFO")
         else:
@@ -111,6 +118,14 @@ class MM_PT_marbles(_SubPanel, bpy.types.Panel):
     def draw(self, context):
         layout, s = self.setup(context)
         glass = s.style == "GLASS_KEYS"
+        if s.style == "LADDER":
+            layout.label(text="One marble plays every note", icon="INFO")
+            layout.prop(s, "ball_style")
+            layout.prop(s, "ball_radius")
+            layout.prop(s, "restitution")
+            layout.prop(s, "gravity")
+            layout.prop(s, "ladder_merge")
+            return
         layout.prop(s, "mode")
         if glass and s.mode in ("PIPES", "CANNON"):
             layout.label(text="The wall leaves no room: uses Marble Rain", icon="ERROR")
@@ -142,6 +157,8 @@ class MM_PT_look(_SubPanel, bpy.types.Panel):
         layout.prop(s, "glow_decay")
         layout.prop(s, "key_bounce")
         layout.prop(s, "camera_mode")
+        if s.style == "LADDER" and s.camera_mode != "NONE":
+            layout.label(text="The camera follows the marble", icon="INFO")
         layout.prop(s, "fps")
         layout.prop(s, "stage")
         layout.prop(s, "bloom")

@@ -21,6 +21,7 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+from . import ladder as ladder_mod
 from . import layout as layout_mod
 from . import materials, physics, styles, synth, vec
 from .animation import TAG, TimeMap, arc_keys, ensure_fcurve, impulse_keys, write_keys
@@ -95,6 +96,28 @@ def physics_params(s, view=None, lay=None) -> physics.PhysicsParams:
         min_gap=s.min_gap,
         max_gap=max(s.max_gap, s.min_gap + 0.05),
     )
+
+
+def ladder_params(s) -> ladder_mod.LadderParams:
+    """Ladder planner settings; platform sizes follow the marble size."""
+    r = s.ball_radius
+    sizes = {name: factor * r for name, factor in styles.LADDER_PLATFORM.items()}
+    return ladder_mod.LadderParams(
+        gravity=s.gravity,
+        ball_radius=r,
+        shape=s.ladder_shape,
+        bounciness=max(ladder_mod.MIN_RESTITUTION, s.restitution),
+        merge=s.ladder_merge,
+        **sizes,
+    )
+
+
+def ladder_marble_plan(lplan) -> physics.Plan:
+    """The single marble as a one-life physics.Plan (one hit per bounce, keyed by its top note)."""
+    hits = [physics.Hit(b.time, max(b.pitches), b.velocity, 0) for b in lplan.bounces]
+    life = physics.Life(arcs=list(lplan.arcs), hits=hits, fade_in=0.12, fade_out=0.4)
+    prm = physics.PhysicsParams(gravity=lplan.params.gravity, ball_radius=lplan.params.ball_radius)
+    return physics.Plan(lives=[life], hits=hits, launches=[], params=prm, warnings=list(lplan.warnings))
 
 
 def plan_inputs(scene, s, pitches):
@@ -839,6 +862,177 @@ def build_glass_camera(scene, view, collection, frame_end: int, mode: str):
     return camera
 
 
+# --------------------------------------------------------------------------
+# The Ladder
+# --------------------------------------------------------------------------
+
+
+def ladder_view(scene, r: float) -> dict:
+    """Camera distance and frame size at the ladder: the shorter side spans LADDER_VIEW_SIZE radii."""
+    lens, sensor = styles.LADDER_LENS, 36.0
+    aspect = _render_aspect(scene)
+    half_short = styles.LADDER_VIEW_SIZE * r / 2.0
+    if aspect >= 1.0:  # landscape (sensor_fit AUTO: the sensor spans the longer side)
+        half_h, half_w = half_short, half_short * aspect
+        tan_v = sensor / 2.0 / lens / aspect
+    else:  # portrait: the full ladder width, and more of it above and below
+        half_h, half_w = half_short / aspect, half_short
+        tan_v = sensor / 2.0 / lens
+    return dict(lens=lens, distance=half_h / tan_v, half_h=half_h, half_w=half_w)
+
+
+def build_ladder_platforms(lplan, colors, material, collection) -> list:
+    """One slab per bounce, its top face touching the marble at the strike. Origin: the contact point."""
+    p = lplan.params
+    meshes = {}
+    objects = []
+    for index, bounce in enumerate(lplan.bounces):
+        # Widths snap down to 5 mm so platforms share a few meshes; narrower never collides.
+        width = max(p.platform_min_width, math.floor(bounce.width / 0.005 + 1e-9) * 0.005)
+        key = round(width, 6)
+        mesh = meshes.get(key)
+        if mesh is None:
+            mesh = bar_mesh(f"MM Platform {width * 1000:.0f} mm", width, p.platform_depth,
+                            p.platform_thickness, bevel=0.3 * p.platform_thickness)
+            _assign_material(mesh, material)
+            meshes[key] = mesh
+        nx, nz = bounce.normal
+        contact = (bounce.position[0] - p.ball_radius * nx, 0.0, bounce.position[1] - p.ball_radius * nz)
+        obj = new_object(f"MM Platform {index + 1:05d}", mesh, collection, contact)
+        obj.rotation_euler = (0.0, bounce.angle, 0.0)
+        pitch = max(bounce.pitches)
+        obj.color = colors[pitch]
+        obj[GLOW_PROP] = 0.0
+        obj["mm_pitch"] = pitch
+        obj["mm_bounce"] = index
+        objects.append(obj)
+    return objects
+
+
+def build_ladder_scenery(lplan, view, collection) -> None:
+    """A dark wall behind the ladder and a thin rod from every platform's back edge into it."""
+    p = lplan.params
+    r = p.ball_radius
+    wall_y = p.platform_depth / 2.0 + styles.LADDER_WALL_GAP * r
+    (x0, z0), (x1, z1) = lplan.bounds()
+    margin_x, margin_z = 3.0 * view["half_w"] + 2.0, 3.0 * view["half_h"] + 2.0
+    wall = new_object("MM Wall", plane_mesh("MM Wall", 1.0), collection,
+                      ((x0 + x1) / 2.0, wall_y, (z0 + z1) / 2.0))
+    wall.rotation_euler = (math.radians(90.0), 0.0, 0.0)  # face the camera (-Y)
+    wall.scale = (x1 - x0 + 2.0 * margin_x, z1 - z0 + 2.0 * margin_z, 1.0)
+    _assign_material(wall.data, materials.wall_material())
+
+    bm = bmesh.new()
+    rod = styles.LADDER_ROD_RADIUS * r
+    for bounce in lplan.bounces:
+        nx, nz = bounce.normal
+        k = r + p.platform_thickness / 2.0  # mid-thickness of the slab, under the contact point
+        x, z = bounce.position[0] - k * nx, bounce.position[1] - k * nz
+        _cylinder_into(bm, (x, p.platform_depth / 2.0 - 0.3 * p.platform_depth, z), (x, wall_y, z), rod, 8)
+        _cylinder_into(bm, (x, wall_y, z), (x, wall_y - 0.15 * r, z), rod * 2.6, 12)  # wall rosette
+    for face in bm.faces:
+        face.smooth = abs(face.normal.y) < 0.5
+    rods = new_object("MM Platform Rods", _mesh_from_bmesh("MM Platform Rods", bm), collection)
+    _assign_material(rods.data, materials.solid_material("MM Rod Metal", (0.03, 0.03, 0.033), 1.0, 0.3))
+
+
+def animate_platforms(platforms, lplan, tmap: TimeMap, glow_decay: float, bounce: float) -> None:
+    """Each platform flashes when struck and gives a little along its normal."""
+    tau = max(0.04, glow_decay)
+
+    def glow(dt):
+        return math.exp(-dt / tau)
+
+    def wobble(dt):
+        return -bounce * math.exp(-dt / 0.06) * math.sin(2.0 * math.pi * 12.0 * dt)
+
+    for obj, hit in zip(platforms, lplan.bounces):
+        strength = 0.35 + 0.65 * hit.velocity / 127.0
+        frames, values = impulse_keys([(hit.time, strength)], tmap, glow, 4.6 * tau, "max", growth=1.25)
+        write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
+        if bounce > 0.0:
+            frames, values = impulse_keys([(hit.time, strength)], tmap, wobble, 0.25, "sum")
+            for axis, component in ((0, hit.normal[0]), (2, hit.normal[1])):
+                write_keys(ensure_fcurve(obj, "delta_location", axis, "Give"), frames,
+                           [v * component for v in values], "LINEAR")
+
+
+def ladder_camera_path(lplan, tmap: TimeMap, frame_end: int, view) -> tuple:
+    """Frames and the camera aim (x, z) for each, following the marble."""
+    frames = list(range(1, frame_end + 1))
+    t0, t1 = lplan.start, lplan.end
+    points = []
+    for frame in frames:
+        x, _, z = lplan.position(min(max(tmap.time(frame), t0), t1))
+        points.append((x, z))
+    reach = (styles.LADDER_REACH[0] * view["half_w"], styles.LADDER_REACH[1] * view["half_h"])
+    return frames, ladder_mod.camera_track(points, tmap.fps, reach)
+
+
+def build_ladder_rig(scene, lplan, tmap: TimeMap, frame_end: int, view, collection, camera_mode: str,
+                     stage: bool):
+    """An empty that follows the marble, carrying the camera and the lights."""
+    r = lplan.params.ball_radius
+    frames, aim = ladder_camera_path(lplan, tmap, frame_end, view)
+    rig = new_object("MM Camera Rig", None, collection, (aim[0][0], 0.0, aim[0][1]))
+    rig.empty_display_type = "SPHERE"
+    rig.empty_display_size = 2.0 * r
+    write_keys(ensure_fcurve(rig, "location", 0, "Follow"), frames, [a[0] for a in aim], "LINEAR")
+    write_keys(ensure_fcurve(rig, "location", 2, "Follow"), frames, [a[1] for a in aim], "LINEAR")
+    if camera_mode == "ORBIT":  # slow swing around the marble
+        sway = math.radians(styles.LADDER_SWAY_DEG)
+        period = styles.LADDER_SWAY_PERIOD * tmap.fps
+        step_frames = max(1, int(tmap.fps / 4))
+        sway_frames = list(range(1, frame_end + 1, step_frames))
+        write_keys(ensure_fcurve(rig, "rotation_euler", 2, "Sway"), sway_frames,
+                   [sway * math.sin(2.0 * math.pi * f / period) for f in sway_frames], "LINEAR")
+
+    h = view["half_h"] * 2.0
+    if stage:
+        wall_y = lplan.params.platform_depth / 2.0 + styles.LADDER_WALL_GAP * r
+        lights = [
+            # Soft key from the upper left, in front: shapes the marble and the platform tops.
+            _area_light("MM Key Light", collection, (-0.9 * h, -1.6 * h, 1.3 * h), (0.0, 0.0, 0.0),
+                        60.0 * h * h, 0.9 * h, 0.9 * h, (1.0, 0.95, 0.88)),
+            # From above, in the ladder's plane: bright rims on the platform edges and the marble's crown.
+            _area_light("MM Top Light", collection, (0.4 * h, -0.2 * h, 1.4 * h), (0.0, 0.0, 0.0),
+                        30.0 * h * h, 0.8 * h, 0.25 * h, (0.85, 0.9, 1.0)),
+            # Wash on the wall behind, falling off towards the frame edges.
+            _area_light("MM Wall Wash", collection, (0.0, -0.5 * h, 1.2 * h), (0.0, wall_y, -0.1 * h),
+                        18.0 * h * h, 1.2 * h, 0.4 * h, (0.8, 0.86, 1.0)),
+            # Low fill on the camera side so the steel never goes black underneath.
+            _area_light("MM Fill Light", collection, (0.5 * h, -1.8 * h, -0.7 * h), (0.0, 0.0, 0.1 * h),
+                        10.0 * h * h, 1.0 * h, 1.0 * h, (0.8, 0.85, 1.0)),
+        ]
+        wash = lights[2]
+        if hasattr(wash.data, "spread"):
+            wash.data.spread = math.radians(80.0)
+        for light in lights:
+            light.parent = rig
+
+    camera = None
+    if camera_mode != "NONE":
+        data = bpy.data.cameras.new("MM Camera")
+        data[TAG] = True
+        data.lens = view["lens"]
+        data.sensor_fit = "AUTO"
+        data.clip_start = max(0.01, 0.05 * view["distance"])
+        data.clip_end = 500.0
+        data.dof.use_dof = True
+        data.dof.focus_object = rig
+        data.dof.aperture_fstop = 5.6
+        az, el = math.radians(styles.LADDER_AZIMUTH_DEG), math.radians(styles.LADDER_ELEVATION_DEG)
+        out = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
+        camera = new_object("MM Camera", data, collection, out * view["distance"])
+        camera.parent = rig
+        track = camera.constraints.new("TRACK_TO")
+        track.target = rig
+        track.track_axis = "TRACK_NEGATIVE_Z"
+        track.up_axis = "UP_Y"
+        scene.camera = camera
+    return rig, camera
+
+
 def audio_output_path(scene, stem: str, pack: bool) -> str:
     """Where to write the synthesized WAV.
 
@@ -883,8 +1077,12 @@ def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
 
 def synthesize_audio(scene, s, notes, lay, stem: str, progress=None) -> str:
     """Render the mallet track to a WAV file and return its path."""
-    x_min, x_max = lay.x_range
-    pans = [synth.pan_for_x(lay.keys[n.pitch].center[0], x_min, x_max) for n in notes]
+    if lay is not None:
+        x_min, x_max = lay.x_range
+        pans = [synth.pan_for_x(lay.keys[n.pitch].center[0], x_min, x_max) for n in notes]
+    else:  # no keyboard to place the notes on: low notes a little left, high notes a little right
+        lo, hi = min(n.pitch for n in notes), max(n.pitch for n in notes)
+        pans = [synth.pan_for_x(n.pitch, lo, hi, width=0.45) for n in notes]
     samples = synth.render(notes, pans=pans, sample_rate=SAMPLE_RATE, timbre=s.timbre, reverb=s.reverb,
                            volume=s.volume, progress=progress)
     path = audio_output_path(scene, stem, s.pack_audio)
@@ -1119,6 +1317,9 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
         scene.render.fps = int(s.fps)
         scene.render.fps_base = 1.0
 
+    if style_of(s) is styles.LADDER:
+        return _generate_ladder(scene, s, notes, stem, step, began, warnings)
+
     lay, prm, view = plan_inputs(scene, s, {n.pitch for n in notes})
     style = style_of(s)
     if s.mode not in style.modes:
@@ -1153,6 +1354,75 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
         marbles=len(plan.lives),
         marble_objects=marble_objects,
         keys=len(key_objects),
+        frame_start=scene.frame_start,
+        frame_end=scene.frame_end,
+        audio_path=audio_path,
+        seconds=time.time() - began,
+        warnings=warnings,
+    )
+
+
+def _generate_ladder(scene, s, notes, stem, step, began, warnings) -> BuildResult:
+    """The Ladder: one marble, a platform per bounce, a camera that follows it down."""
+    lplan = ladder_mod.plan_ladder(notes, ladder_params(s))
+    warnings.extend(lplan.warnings)
+    plan = ladder_marble_plan(lplan)
+    step(0.1)
+
+    fps = scene_fps(scene)
+    lead = max(0.5, -lplan.start + 0.5)
+    tmap = TimeMap(1 + math.ceil(lead * fps), fps)
+    frame_end = math.ceil(tmap.frame(lplan.end + 0.5))
+
+    wav_path = None
+    if s.audio_mode == "SYNTH":
+        wav_path = synthesize_audio(scene, s, notes, None, stem, progress=lambda f: step(0.1 + 0.4 * f))
+    step(0.5)
+
+    clear_generated(scene)
+    try:
+        root = bpy.data.collections.new(ROOT_NAME)
+        root[TAG] = True
+        scene.collection.children.link(root)
+        colls = {}
+        for name in ("Instrument", "Marbles", "Stage"):
+            coll = bpy.data.collections.new(f"MM {name}")
+            coll[TAG] = True
+            root.children.link(coll)
+            colls[name] = coll
+
+        pitches = {n.pitch for n in notes}
+        colors = key_colors(pitches, s.color_mode, tuple(s.key_color), notes)
+        view = ladder_view(scene, s.ball_radius)
+        platforms = build_ladder_platforms(lplan, colors, materials.key_material(s.glow_strength, base_glow=0.0),
+                                           colls["Instrument"])
+        if s.stage:
+            build_ladder_scenery(lplan, view, colls["Instrument"])
+        step(0.65)
+
+        sphere = sphere_mesh("MM Marble", s.ball_radius)
+        _assign_material(sphere, materials.marble_material(s.ball_style))
+        marble_objects = build_marbles(plan, colors, sphere, colls["Marbles"], tmap, s.ball_style == "NOTE")
+        animate_platforms(platforms, lplan, tmap, s.glow_decay, s.key_bounce)
+        step(0.85)
+
+        if s.stage:
+            materials.dark_world(scene)
+        if s.stage or s.camera_mode != "NONE":
+            build_ladder_rig(scene, lplan, tmap, frame_end, view, colls["Stage"], s.camera_mode, s.stage)
+        audio_path = setup_audio(scene, s, tmap, wav_path, warnings)
+        configure_scene(scene, s, frame_end, warnings)
+        scene.render.motion_blur_shutter = styles.LADDER_SHUTTER
+    except Exception:
+        clear_generated(scene)  # never leave a half-built scene behind
+        raise
+    step(1.0)
+    return BuildResult(
+        scene=scene,
+        notes=len(notes),
+        marbles=1,
+        marble_objects=marble_objects,
+        keys=len(platforms),
         frame_start=scene.frame_start,
         frame_end=scene.frame_end,
         audio_path=audio_path,

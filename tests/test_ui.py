@@ -58,7 +58,7 @@ def draw_all(context):
     return log
 
 
-@pytest.mark.parametrize("style", ["CLASSIC", "GLASS_KEYS"])
+@pytest.mark.parametrize("style", ["CLASSIC", "GLASS_KEYS", "LADDER"])
 @pytest.mark.parametrize("source", ["MIDI", "DEMO"])
 @pytest.mark.parametrize("mode", ["PIPES", "BOUNCE", "DROP"])
 @pytest.mark.parametrize("audio", ["SYNTH", "FILE", "NONE"])
@@ -71,9 +71,14 @@ def test_panels_draw(style, source, mode, audio):
         item.label = "Track 1"
     log = draw_all(bpy.context)
     drawn = {name for kind, name in log if kind == "prop"}
-    assert "mode" in drawn and "style" in drawn and "key_color" in drawn
+    assert "style" in drawn and "key_color" in drawn
     assert ("layout" in drawn) == (style == "CLASSIC")
-    assert ("bounce" in mode.lower()) == ("min_gap" in drawn)
+    if style == "LADDER":  # one marble: no marble modes, launchers or key sizes
+        assert {"ladder_shape", "ladder_merge", "ball_radius", "restitution"} <= drawn
+        assert not drawn & {"mode", "min_gap", "flight_time", "key_width", "drop_height"}
+    else:
+        assert "mode" in drawn and not drawn & {"ladder_shape", "ladder_merge"}
+        assert ("bounce" in mode.lower()) == ("min_gap" in drawn)
     assert ("operator", "marble_music.generate") in log
 
 

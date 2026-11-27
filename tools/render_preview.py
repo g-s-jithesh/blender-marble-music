@@ -1,8 +1,9 @@
 """Render preview stills of the demo song with headless Blender (``pip install bpy``).
 
 Usage:
-    python tools/render_preview.py OUT_DIR [--style CLASSIC|GLASS_KEYS] [--mode PIPES] [--layout PIANO] [--ball CHROME]
-        [--times 6 9.5] [--res 960 540] [--samples 16] [--engine EEVEE|CYCLES] [--bars 6]
+    python tools/render_preview.py OUT_DIR [--style CLASSIC|GLASS_KEYS|LADDER] [--mode PIPES] [--layout PIANO]
+        [--shape ZIGZAG|STAIRS] [--ball CHROME] [--times 6 9.5] [--res 960 540] [--samples 16]
+        [--engine EEVEE|CYCLES] [--bars 6]
 
 ``--times`` are seconds of song time.
 """
@@ -17,14 +18,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bpy  # noqa: E402
 
 import marble_music  # noqa: E402
-from marble_music import builder, demo, layout, physics  # noqa: E402
+from marble_music import builder, demo, ladder, physics, styles  # noqa: E402
 
 
 def song_frame0(scene, notes, settings):
     """Frame where song time 0 sits (same rule as the builder)."""
-    lay, prm, _view = builder.plan_inputs(scene, settings, {n.pitch for n in notes})
-    plan = physics.plan_marbles(notes, lay, prm)
-    return 1 + math.ceil(max(0.5, -plan.start + 0.5) * builder.scene_fps(scene))
+    if builder.style_of(settings) is styles.LADDER:
+        start = ladder.plan_ladder(notes, builder.ladder_params(settings)).start
+    else:
+        lay, prm, _view = builder.plan_inputs(scene, settings, {n.pitch for n in notes})
+        start = physics.plan_marbles(notes, lay, prm).start
+    return 1 + math.ceil(max(0.5, -start + 0.5) * builder.scene_fps(scene))
 
 
 def main():
@@ -34,6 +38,7 @@ def main():
     ap.add_argument("--mode", default=None)
     ap.add_argument("--layout", default="PIANO")
     ap.add_argument("--ball", default="CHROME")
+    ap.add_argument("--shape", default="ZIGZAG", help="Ladder shape")
     ap.add_argument("--times", type=float, nargs="+", default=[6.0])
     ap.add_argument("--res", type=int, nargs=2, default=[960, 540])
     ap.add_argument("--samples", type=int, default=16)
@@ -50,6 +55,7 @@ def main():
     s.layout, s.ball_style = args.layout, args.ball
     if args.mode:
         s.mode = args.mode
+    s.ladder_shape = args.shape
     s.audio_mode = "NONE"
     notes = demo.bach_prelude(bars=args.bars)
     scene.render.resolution_x, scene.render.resolution_y = args.res  # before generate: the camera
@@ -66,8 +72,11 @@ def main():
     for t in args.times:
         frame = int(round(frame0 + t * builder.scene_fps(scene)))
         scene.frame_set(frame)
-        kind = builder.layout_params(s).kind
-        name = f"{args.style.lower()}_{kind.lower()}_{s.mode.lower()}_{args.ball.lower()}_{t:05.2f}s.png"
+        if builder.style_of(s) is styles.LADDER:
+            kind, mode = "ladder", s.ladder_shape
+        else:
+            kind, mode = builder.layout_params(s).kind, s.mode
+        name = f"{args.style.lower()}_{kind.lower()}_{mode.lower()}_{args.ball.lower()}_{t:05.2f}s.png"
         scene.render.filepath = os.path.join(args.out, name)
         bpy.ops.render.render(write_still=True, scene=scene.name)
         print("RENDERED", scene.render.filepath, "frame", frame)

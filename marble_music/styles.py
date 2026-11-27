@@ -56,7 +56,19 @@ GLASS_KEYS = Style(
     ),
 )
 
-STYLES = {style.id: style for style in (CLASSIC, GLASS_KEYS)}
+LADDER = Style(
+    id="LADDER",
+    label="The Ladder (One Marble)",
+    description="One marble plays the whole song, bouncing down a ladder of platforms placed where it lands, "
+                "with true bounce physics; the camera follows it down",
+    modes=("DROP",),  # no marble modes: a single marble does everything
+    preset=dict(
+        camera_mode="ORBIT", key_bounce=0.004, ball_style="CHROME", glow_strength=6.0, ball_radius=0.03,
+        restitution=0.6, gravity=9.81,
+    ),
+)
+
+STYLES = {style.id: style for style in (CLASSIC, GLASS_KEYS, LADDER)}
 
 
 def get(style_id: Optional[str]) -> Style:
@@ -74,5 +86,19 @@ GLASS_PUSH_IN = (0.06, -0.02)  # "Moving" camera: start 6% farther back, end 2% 
 GLASS_MAX_FLEX = 0.05  # radians: plates flex about their pins; keeps the pin ends inside the glass
 GLASS_FALL_TIME = 60.0  # seconds a struck marble may fall: long enough to leave the frame at low gravity
 
+# Ladder geometry, in marble radii (a 3 cm marble: platforms 16 x 10 x 1.6 cm, a 72 cm wide view)
+LADDER_PLATFORM = dict(platform_width=16 / 3, platform_min_width=2.0, platform_thickness=1.6 / 3,
+                       platform_depth=10 / 3, step=14 / 3, column=80 / 3)
+LADDER_WALL_GAP = 1.2  # wall this far behind the platforms' back edges, spanned by a rod each
+LADDER_ROD_RADIUS = 0.1
+LADDER_VIEW_SIZE = 24.0  # the frame's shorter side, at the ladder
+LADDER_REACH = (0.55, 0.45)  # the marble never strays further from the frame centre (fraction of half size)
+LADDER_LENS = 50.0
+LADDER_ELEVATION_DEG = 8.0  # a little from above and from the side, so platforms read as slabs
+LADDER_AZIMUTH_DEG = 14.0
+LADDER_SWAY_DEG = 7.0  # "Moving" camera: slow swing around the marble
+LADDER_SWAY_PERIOD = 24.0  # seconds
+LADDER_SHUTTER = 0.25  # motion blur: the camera tracks the marble, so a full shutter would smear the set
 
-__all__ = ["ALL_MODES", "CLASSIC", "GLASS_KEYS", "MODE_LABELS", "STYLES", "Style", "get"]
+
+__all__ = ["ALL_MODES", "CLASSIC", "GLASS_KEYS", "LADDER", "MODE_LABELS", "STYLES", "Style", "get"]

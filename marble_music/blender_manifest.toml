@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "marble_music"
-version = "1.1.1"
+version = "1.2.0"
 name = "Marble Music"
 tagline = "Turn MIDI files into marble music animations with synced sound"
 maintainer = "Gopalan Srinivasan Jithesh <184055415+g-s-jithesh@users.noreply.github.com>"

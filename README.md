@@ -2,7 +2,8 @@
 
 Turn any MIDI file into a marble-music animation. Marbles fly on exact
 ballistic arcs and strike glowing xylophone keys at the precise moment of
-every note, and a built-in mallet synthesizer renders a matching audio track,
+every note (or a single marble bounces all the way down a ladder of
+platforms), and a built-in mallet synthesizer renders a matching audio track,
 so you can render a finished video straight away.
 
 ![Four layouts and marble modes](docs/preview_grid.png)
@@ -39,16 +40,38 @@ look, which you can then tweak.
 | --- | --- |
 | **Classic Marimba** | Rainbow marimba (or xylophone row, arc, spiral) with brass resonators; pipes, cannon, marble rain or bounce chains |
 | **The Track (Glass Keys)** | A straight row of thin smoked-glass plates cantilevered from a wall on dark metal pins, across the lower-middle third of a frontal frame. Marbles drop in from above the frame (or hop along the row) and bounce away from the wall |
+| **The Ladder (One Marble)** | One marble plays the whole song. It bounces down a ladder of glowing platforms, one per note, each placed exactly where the marble lands, and the camera follows it down. **Zigzag Ladder** alternates left and right rungs; **Switchback Stairs** skips down a staircase and turns back at the sides |
 
 ![The Track (Glass Keys)](docs/preview_glass_keys.png)
+
+![The Ladder: one marble, a platform per note](docs/preview_ladder.png)
+
+### The Ladder: real bounces
+
+Every bounce is a true collision with a fixed, frictionless platform:
+`v_out = v_in - (1 + e)(v_in . n) n`. The velocity along the platform is kept,
+the velocity into it is reversed and scaled by the platform's bounciness `e`
+(never above 1), so no bounce adds energy and the marble only speeds up by
+falling. For each note the planner picks where the marble should go next,
+solves the platform's tilt `n` (along `v_out - v_in`) and bounciness from that,
+and keeps it only if neither the platform nor the flight touches anything
+else. Notes closer than the **Chord Window** share one bounce.
+
+Physics sets the shape. A marble that bounces every `dt` seconds on flat
+platforms can only step down about `g dt^2 (1 - e) / (2 (1 + e))` per note, and
+it can only turn around when it falls about as fast as it moves sideways. So
+steady notes make a zigzag ladder, fast runs skip sideways down gentle
+stairs, and long rests become long falls (a slow marble has no energy to lob
+itself up; trim very long rests with Start / End). The scale is real: a 3 cm
+marble on 16 cm platforms.
 
 ## Install
 
 Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS).
 
-1. Download `marble_music-1.1.1.zip` from the
+1. Download `marble_music-1.2.0.zip` from the
    [latest release](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)
-   (also in [`release/`](release/marble_music-1.1.1.zip), or build it with
+   (also in [`release/`](release/marble_music-1.2.0.zip), or build it with
    `python tools/build_extension.py`).
 2. In Blender: **Edit > Preferences > Get Extensions**, open the **v** menu
    (top right), choose **Install from Disk...** and pick the zip.
@@ -67,9 +90,9 @@ Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS)
 | Panel | Settings |
 | --- | --- |
 | Song | start/end time, speed, transpose, drum channel |
-| Instrument | layout, colours (rainbow, note name, track, single), key size, full range, resonators, frame |
-| Marbles | mode, flight time or drop height, hop limits (bounce chain), material (chrome, glass, note colour), size, bounciness, gravity |
-| Look | glow strength and fade, key wobble, camera (orbit, static, none), frame rate, stage, bloom |
+| Instrument | layout, colours (rainbow, note name, track, single), key size, full range, resonators, frame; Ladder: shape |
+| Marbles | mode, flight time or drop height, hop limits (bounce chain), material (chrome, glass, note colour), size, bounciness, gravity; Ladder: chord window |
+| Look | glow strength and fade, key wobble, camera (moving, static, none; the Ladder's camera always follows the marble), frame rate, stage, bloom |
 | Sound | synthesize (instrument, reverb, volume, pack) or your own audio file with offset |
 
 ## How it works
@@ -96,12 +119,13 @@ Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS)
 
 ```bash
 pip install bpy==5.2.2 numpy pytest mido   # bpy 5.2 needs Python 3.13
-python -m pytest tests -q                  # ~1,100 unit, fuzz and headless Blender tests
+python -m pytest tests -q                  # ~1,300 unit, fuzz and headless Blender tests
 python tools/render_preview.py renders --layout ARC --mode CANNON --times 6
-python tools/build_extension.py            # -> dist/marble_music-1.1.1.zip
+python tools/render_clip.py ladder.mp4 --style LADDER --seconds 6   # short MP4 with sound (needs ffmpeg)
+python tools/build_extension.py            # -> dist/marble_music-1.2.0.zip
 ```
 
-The planning code (`midi`, `layout`, `physics`, `synth`, `demo`) is pure
+The planning code (`midi`, `layout`, `physics`, `ladder`, `styles`, `synth`, `demo`) is pure
 Python and does not import `bpy`. `builder`, `animation`, `materials`,
 `props`, `operators` and `ui` are the Blender side.
 

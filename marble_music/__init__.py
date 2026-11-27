@@ -2,13 +2,14 @@
 """Marble Music: turn MIDI files into marble-music animations in Blender.
 
 Marbles fly on exact ballistic arcs and strike glowing xylophone keys on
-every note; a built-in mallet synthesizer renders a matching audio track.
+every note (or, in The Ladder, one marble bounces down a ladder of platforms);
+a built-in mallet synthesizer renders a matching audio track.
 """
 
 bl_info = {
     "name": "Marble Music",
     "author": "Gopalan Srinivasan Jithesh",
-    "version": (1, 1, 1),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Marble Music",
     "description": "Turn MIDI files into marble-music animations with synced audio",
@@ -23,9 +24,9 @@ if "_MODULES" in globals():
 
     _MODULES = [importlib.reload(module) for module in _MODULES]
 else:
-    from . import vec, midi, layout, physics, synth, demo
+    from . import vec, midi, layout, physics, ladder, styles, synth, demo
 
-    _MODULES = [vec, midi, layout, physics, synth, demo]
+    _MODULES = [vec, midi, layout, physics, ladder, styles, synth, demo]
     try:
         import bpy  # noqa: F401
     except ImportError:  # imported outside Blender, e.g. by the unit tests
