@@ -132,7 +132,7 @@ class MM_Settings(bpy.types.PropertyGroup):
     new_scene: BoolProperty(name="Build in New Scene", default=True,
                             description="Create a separate scene instead of adding to the current one")
     viewport_preview: BoolProperty(name="Preview in Viewport", default=True,
-                                   description="Switch the 3D view to the camera with material preview")
+                                   description="Switch the 3D view to the camera in rendered shading")
 
     # Sound --------------------------------------------------------------
     audio_mode: EnumProperty(name="Sound", items=AUDIO, default="SYNTH")

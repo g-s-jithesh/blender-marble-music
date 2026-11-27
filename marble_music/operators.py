@@ -82,7 +82,7 @@ def preview_in_viewport(context, scene) -> None:
         if area.type != "VIEW_3D":
             continue
         space = area.spaces.active
-        space.shading.type = "MATERIAL"
+        space.shading.type = "RENDERED"  # real stage lights and glow (Material Preview uses a studio HDRI)
         if hasattr(space.shading, "use_compositor"):
             space.shading.use_compositor = "CAMERA"
         if scene.camera is not None and space.region_3d is not None:
