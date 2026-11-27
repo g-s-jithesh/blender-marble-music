@@ -1,0 +1,24 @@
+# Marble Music (Blender extension)
+
+MIDI -> marble-music animation for Blender 4.2+ (developed and tested on 5.2 LTS).
+
+## Layout
+- `marble_music/` is the extension package (manifest: `blender_manifest.toml`).
+  - Pure Python, never import `bpy`: `vec`, `midi` (SMF reader/writer), `layout` (key placement),
+    `physics` (ballistic planner, modes PIPES/CANNON/DROP/BOUNCE), `synth` (numpy audio), `demo`.
+  - Blender side: `animation` (F-Curve helpers, exact-parabola Bezier keys), `materials`,
+    `builder` (`generate()` / `clear_generated()`), `props` (`scene.marble_music`), `operators`, `ui`.
+- `tests/`: pytest. `test_blender.py` runs headless with `pip install bpy==5.2.2` (Python 3.13).
+- `tools/`: `build_extension.py` (zip to `dist/`), `render_preview.py` (headless EEVEE stills).
+
+## Commands
+- `python -m pytest tests -q` (all tests; add `-W error::DeprecationWarning` to catch API deprecations)
+- `python tools/build_extension.py`
+- `python tools/render_preview.py /tmp/renders --layout PIANO --mode PIPES --times 6`
+
+## Rules
+- Everything generated gets the `mm_generated` custom property; clearing only removes tagged data.
+- Song time t maps to frame `frame0 + t * fps`; strikes must stay exact (tests check F-Curves).
+- Keep version-specific API behind feature checks (layered actions 4.4+, `strips` vs `sequences`,
+  `scene.compositing_node_group` 5.x vs `scene.node_tree` 4.x, EEVEE engine id).
+- `__init__.py` reloads submodules only when Blender reloads the package; do not reload in `register()`.
