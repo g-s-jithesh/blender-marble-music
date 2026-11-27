@@ -178,3 +178,29 @@ def test_operators_with_a_midi_file(tmp_path):
     current.marble_music.midi_path = str(tmp_path / "missing.mid")
     with pytest.raises(RuntimeError):
         bpy.ops.marble_music.generate()
+
+
+def test_impulse_keys_hold_jump_and_decay():
+    tmap = TimeMap(10, 60.0)
+    events = [(1.0, 1.0), (1.2, 0.5), (3.0, 1.0)]
+    tau = 0.3
+
+    def glow(dt):
+        return math.exp(-dt / tau)
+
+    for growth in (1.0, 1.25):
+        frames, values = animation.impulse_keys(events, tmap, glow, 4.6 * tau, "max", growth=growth)
+        assert frames == sorted(frames) and len(set(frames)) == len(frames)
+        exact = {}
+        for f, v in zip(frames, values):
+            t = tmap.time(f)
+            expect = max([w * glow(t - te) for te, w in events if 0 <= t - te <= 4.6 * tau] or [0.0])
+            assert v == pytest.approx(expect, abs=1e-12)
+            exact[f] = v
+        assert exact[tmap.frame(1.0) - 1] == 0.0 and exact[tmap.frame(1.0)] == pytest.approx(1.0)
+        assert values[-1] == 0.0
+    dense, _ = animation.impulse_keys(events, tmap, glow, 4.6 * tau, "max", growth=1.0)
+    sparse, _ = animation.impulse_keys(events, tmap, glow, 4.6 * tau, "max", growth=1.25)
+    assert len(sparse) < len(dense) / 2.5
+    summed = animation.impulse_keys([(1.0, 1.0), (1.0 + 1 / 60, 1.0)], tmap, glow, 1.0, "sum")[1]
+    assert max(summed) == pytest.approx(1.0 + math.exp(-1 / 60 / tau))

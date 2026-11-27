@@ -175,26 +175,51 @@ def impulse_keys(
     window: float,
     combine: str = "max",
     base: float = 0.0,
+    growth: float = 1.0,
 ):
-    """Sample ``base + combine(weight * response(t - t_event))`` once per frame.
+    """Sample ``base + combine(weight * response(t - t_event))`` at frames near events.
 
-    *events* are (time_s, weight). Only frames near events get keys; the value
-    is exactly *base* between them. Returns (frames, values) for LINEAR keys.
+    *events* are (time_s, weight); *response* is 0 before an event and is cut
+    off after *window* seconds. Each event gets a key on the last frame before
+    it (holding the previous value), then keys that are 1 frame apart and grow
+    by *growth* per key (use 1.0 for oscillations, >1 for smooth decays to
+    save keys), then a key where it has ended. Every key sums or maxes all
+    events active at that frame. Returns (frames, values) for LINEAR keys.
     """
     eps = 1e-9  # an event exactly on a frame shows on that frame despite float rounding
-    acc = {}
-    for t_event, weight in events:
+    events = sorted(events)
+    if not events:
+        return [], []
+    frames = set()
+    for t_event, _weight in events:
         first = math.ceil(tmap.frame(t_event) - 1e-6) - 1  # last frame strictly before the event
         last = math.ceil(tmap.frame(t_event + window)) + 1
-        for frame in range(first, last + 1):
-            dt = tmap.time(frame) - t_event
-            value = weight * response(max(0.0, dt)) if -eps <= dt <= window else 0.0
-            if combine == "max":
-                acc[frame] = max(acc.get(frame, 0.0), value)
-            else:
-                acc[frame] = acc.get(frame, 0.0) + value
-    frames = sorted(acc)
-    return [float(f) for f in frames], [base + acc[f] for f in frames]
+        frames.add(first)
+        offset, step = 1.0, 1.0
+        while first + round(offset) < last:
+            frames.add(first + round(offset))
+            step *= growth
+            offset += max(1.0, step)
+        frames.add(last)
+
+    out_frames, out_values = [], []
+    oldest = 0
+    for frame in sorted(frames):
+        t = tmap.time(frame)
+        while oldest < len(events) and events[oldest][0] < t - window - eps:
+            oldest += 1
+        acc = 0.0
+        j = oldest
+        while j < len(events) and events[j][0] <= t + eps:
+            t_event, weight = events[j]
+            dt = t - t_event
+            if dt <= window:
+                value = weight * response(max(0.0, dt))
+                acc = max(acc, value) if combine == "max" else acc + value
+            j += 1
+        out_frames.append(float(frame))
+        out_values.append(base + acc)
+    return out_frames, out_values
 
 
 __all__ = [

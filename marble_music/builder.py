@@ -448,10 +448,10 @@ def animate_keys(key_objects: dict, plan, tmap: TimeMap, glow_decay: float, boun
         hits = events.get(pitch)
         if not hits:
             continue
-        frames, values = impulse_keys(hits, tmap, glow, 4.6 * tau, "max")
+        frames, values = impulse_keys(hits, tmap, glow, 4.6 * tau, "max", growth=1.25)
         write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
         if bounce > 0.0:
-            frames, values = impulse_keys(hits, tmap, wobble, 0.45, "sum")
+            frames, values = impulse_keys(hits, tmap, wobble, 0.3, "sum")  # < 4% left after 0.3 s
             write_keys(ensure_fcurve(obj, "delta_location", 2, "Wobble"), frames, values, "LINEAR")
 
 
@@ -463,9 +463,10 @@ def animate_launchers(launcher_objects: dict, plan, tmap: TimeMap) -> None:
         shots = events.get(launcher)
         if not shots:
             continue
-        frames, values = impulse_keys(shots, tmap, lambda dt: math.exp(-dt / 0.12), 0.6, "max")
+        frames, values = impulse_keys(shots, tmap, lambda dt: math.exp(-dt / 0.12), 0.6, "max", growth=1.25)
         write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
-        frames, values = impulse_keys(shots, tmap, lambda dt: 0.3 * math.exp(-dt / 0.07), 0.35, "max", base=1.0)
+        frames, values = impulse_keys(shots, tmap, lambda dt: 0.3 * math.exp(-dt / 0.07), 0.35, "max",
+                                      base=1.0, growth=1.25)
         for axis in (0, 1):
             write_keys(ensure_fcurve(obj, "delta_scale", axis, "Recoil"), frames, values, "LINEAR")
 
