@@ -1,6 +1,6 @@
 # Marble Music (Blender extension)
 
-MIDI -> marble-music animation for Blender 4.2+ (developed and tested on 5.2 LTS).
+MIDI -> marble-music animation for Blender 4.2+ (tests pass on 4.2, 4.3, 4.4, 4.5 and 5.2).
 
 ## Layout
 - `marble_music/` is the extension package (manifest: `blender_manifest.toml`).
@@ -9,7 +9,9 @@ MIDI -> marble-music animation for Blender 4.2+ (developed and tested on 5.2 LTS
   - Blender side: `animation` (F-Curve helpers, exact-parabola Bezier keys), `materials`,
     `builder` (`generate()` / `clear_generated()`), `props` (`scene.marble_music`), `operators`, `ui`.
 - `tests/`: pytest. `test_blender.py` runs headless with `pip install bpy==5.2.2` (Python 3.13).
-- `tools/`: `build_extension.py` (zip to `dist/`), `render_preview.py` (headless EEVEE stills).
+- `tools/`: `build_extension.py` (zip to `dist/`; copy to `release/` when bumping the version),
+  `render_preview.py` (headless EEVEE stills).
+- Older Blender: `uv venv -p 3.11 /tmp/v45 && uv pip install --python /tmp/v45/bin/python "bpy==4.5.*" pytest numpy`.
 
 ## Commands
 - `python -m pytest tests -q` (all tests; add `-W error::DeprecationWarning` to catch API deprecations)

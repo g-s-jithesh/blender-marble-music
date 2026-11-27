@@ -32,10 +32,10 @@ so you can render a finished video straight away.
 
 ## Install
 
-Requires Blender 4.2 or newer (tested on 5.2 LTS).
+Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS).
 
-1. Download `marble_music-1.0.0.zip` (from Releases, or build it with
-   `python tools/build_extension.py`).
+1. Download [`release/marble_music-1.0.0.zip`](release/marble_music-1.0.0.zip)
+   (or build it with `python tools/build_extension.py`).
 2. In Blender: **Edit > Preferences > Get Extensions**, open the **v** menu
    (top right), choose **Install from Disk...** and pick the zip.
 
@@ -82,7 +82,7 @@ Requires Blender 4.2 or newer (tested on 5.2 LTS).
 
 ```bash
 pip install bpy==5.2.2 numpy pytest mido   # bpy 5.2 needs Python 3.13
-python -m pytest tests -q                  # unit + headless Blender tests
+python -m pytest tests -q                  # ~1,100 unit, fuzz and headless Blender tests
 python tools/render_preview.py renders --layout ARC --mode CANNON --times 6
 python tools/build_extension.py            # -> dist/marble_music-1.0.0.zip
 ```
