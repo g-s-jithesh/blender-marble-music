@@ -161,6 +161,8 @@ def arc_keys(arcs: Sequence, axis: int, tmap: TimeMap):
     The last key is CONSTANT so a pooled marble holds still until its next life.
     """
     frames, values, interps, left, right = [], [], [], [], []
+    if not arcs:
+        return frames, values, interps, left, right
     for i, arc in enumerate(arcs):
         f0, f1 = tmap.frame(arc.t0), tmap.frame(arc.t1)
         third_f = (f1 - f0) / 3.0

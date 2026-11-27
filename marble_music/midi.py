@@ -18,11 +18,13 @@ from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional, Sequence
 
 DEFAULT_TEMPO = 500_000  # microseconds per quarter note (= 120 BPM)
+MAX_FILE_BYTES = 64 * 1024 * 1024  # real MIDI files are kilobytes; refuse anything absurd
 DRUM_CHANNEL = 9  # General MIDI percussion is channel 10 (zero-based 9)
 
 __all__ = [
     "DEFAULT_TEMPO",
     "DRUM_CHANNEL",
+    "MAX_FILE_BYTES",
     "MidiData",
     "MidiError",
     "Note",
@@ -114,7 +116,8 @@ class MidiData:
 def read_midi(path: str) -> MidiData:
     """Read a ``.mid`` / ``.midi`` / ``.rmi`` file from disk."""
     with open(path, "rb") as fh:
-        return parse_midi(fh.read())
+        data = fh.read(MAX_FILE_BYTES + 1)
+    return parse_midi(data)
 
 
 def _read_vlq(data: bytes, pos: int, end: int) -> tuple:
@@ -293,6 +296,8 @@ def _pair_notes(track: Track, events, tempo_map: _TempoMap) -> None:
 
 def parse_midi(data: bytes) -> MidiData:
     """Parse the bytes of a Standard MIDI File."""
+    if len(data) > MAX_FILE_BYTES:
+        raise MidiError(f"file is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB; not a normal MIDI file")
     data = _unwrap_riff(bytes(data))
     head = data.find(b"MThd")
     if head < 0 or head > 4096:

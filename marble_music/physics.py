@@ -214,7 +214,7 @@ def exit_arc(point: tuple, t: float, v_in: tuple, key: Key, layout: Layout, prm:
     back to the height it was struck at.
     """
     g = prm.gravity
-    vz = max(prm.restitution * abs(v_in[2]), prm.min_bounce_speed * math.sqrt(g / 9.81))
+    vz = max(prm.restitution * abs(v_in[2]), prm.min_bounce_speed * math.sqrt(g / 9.81), 0.2)
     time_back = 2.0 * vz / g
     needed = (key.edge_dist + prm.ball_radius + prm.exit_margin) / time_back
     horizontal = (v_in[0], v_in[1], 0.0)
@@ -348,6 +348,9 @@ def _plan_bounce(notes, layout: Layout, prm: PhysicsParams) -> list:
                 continue
             arrive_vz = hop[2] / gap - 0.5 * g * gap
             if arrive_vz > -0.3:  # must come down onto the key, not up through it
+                continue
+            leave_vz = hop[2] / gap + 0.5 * g * gap
+            if leave_vz < 0.3:  # must bounce up off the last key, not dive through it
                 continue
             candidates.append((reach + 0.25 * gap, len(candidates), chain))
         candidates.sort(key=lambda c: (c[0], c[1]))

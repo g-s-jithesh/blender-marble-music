@@ -133,10 +133,8 @@ def test_audio_strip_is_aligned_and_packed():
     strip = strips[0]
     start = strip.left_handle if "left_handle" in strip.bl_rna.properties else strip.frame_final_start
     assert start == tmap.frame0
-    assert strip.sound.packed_file is not None
-    with wave.open(result.audio_path) as fh:
-        seconds = fh.getnframes() / fh.getframerate()
-    assert seconds > NOTES[-1].start
+    assert strip.sound.packed_file is not None and strip.sound.packed_file.size > 48000 * 4 * NOTES[-1].start
+    assert result.audio_path is None  # the temporary WAV is deleted once packed
     assert scene.sync_mode == "AUDIO_SYNC"
     builder.generate(scene, s, NOTES, stem="test")
     assert len([st for st in builder._strips(scene) if st.name.startswith(builder.AUDIO_STRIP)]) == 1

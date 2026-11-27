@@ -48,10 +48,9 @@ def main():
     s.mode, s.layout, s.ball_style = args.mode, args.layout, args.ball
     s.audio_mode = "NONE"
     notes = demo.bach_prelude(bars=args.bars)
+    scene.render.resolution_x, scene.render.resolution_y = args.res  # before generate: the camera
+    scene.render.resolution_percentage = 100                          # is framed for this aspect
     builder.generate(scene, s, notes)
-
-    scene.render.resolution_x, scene.render.resolution_y = args.res
-    scene.render.resolution_percentage = 100
     if args.engine == "CYCLES":
         scene.render.engine = "CYCLES"
         scene.cycles.samples = args.samples

@@ -12,6 +12,7 @@ import colorsys
 import heapq
 import math
 import os
+import tempfile
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -27,7 +28,10 @@ from .materials import GLOW_PROP
 
 ROOT_NAME = "Marble Music"
 AUDIO_STRIP = "MM Audio"
+AUDIO_FILE_PROP = "mm_audio_file"
 SAMPLE_RATE = 48000
+MAX_SONG_SECONDS = 20 * 60  # longer songs: pick a section with Start / End
+MAX_NOTES = 30_000
 
 
 @dataclass
@@ -89,6 +93,8 @@ def _hsv_linear(h: float, s: float = 0.78, v: float = 1.0) -> tuple:
 def key_colors(pitches, mode: str, single=(0.2, 0.6, 1.0), notes=()) -> dict:
     """RGBA (linear) colour per pitch."""
     pitches = sorted(pitches)
+    if not pitches:
+        return {}
     lo, hi = pitches[0], pitches[-1]
     span = max(1, hi - lo)
     track_of = {}
@@ -253,7 +259,7 @@ def clear_generated(scene) -> int:
     strips = _strips(scene)
     if strips is not None:
         for strip in list(strips):
-            if strip.name.startswith(AUDIO_STRIP):
+            if strip.get(TAG):
                 strips.remove(strip)
 
     tree = getattr(scene, "compositing_node_group", None)
@@ -262,9 +268,9 @@ def clear_generated(scene) -> int:
     elif not hasattr(scene, "compositing_node_group") and getattr(scene, "node_tree", None) is not None:
         _remove_legacy_bloom(scene.node_tree)
     previous = scene.get(materials.PREV_WORLD)
+    if scene.world is not None and scene.world.get(TAG):
+        scene.world = previous  # the user's own world, or none
     if previous is not None:
-        if scene.world is None or scene.world.get(TAG):
-            scene.world = previous
         del scene[materials.PREV_WORLD]
     _purge_tagged_orphans()
     return count
@@ -386,7 +392,7 @@ def build_launchers(lay, plan, prm, colors, cyl_mesh, launcher_mat, frame_mat, c
 # --------------------------------------------------------------------------
 
 
-def assign_pool(lives, tmap: TimeMap, gap_frames: float = 1.0):
+def assign_pool(lives, tmap: TimeMap, gap_frames: float = 2.0):
     """Give each life a marble object; lives that never overlap share one."""
     heap, owners, count = [], [], 0
     for life in lives:
@@ -433,6 +439,15 @@ def build_marbles(plan, colors, sphere, collection, tmap: TimeMap, color_by_note
         for axis in range(3):
             frames, values, interps, left, right = [], [], [], [], []
             for f, v, i, hl, hr in keys[("location", axis)]:
+                if frames:
+                    # Hidden between lives (scale 0): jump to the next spawn point halfway
+                    # through the gap, so motion blur never streaks across the stage.
+                    mid = 0.5 * (frames[-1] + f[0])
+                    frames.append(mid)
+                    values.append(v[0])
+                    interps.append("CONSTANT")
+                    left.append((mid - 0.25, v[0]))
+                    right.append((mid + 0.25, v[0]))
                 frames += f
                 values += v
                 interps += i
@@ -622,13 +637,29 @@ def build_camera(scene, lay, plan, collection, frame_end: int, mode: str):
     return camera
 
 
-def audio_output_path(settings, stem: str) -> str:
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in stem) or "marble_music"
-    if bpy.data.is_saved:
-        folder = bpy.path.abspath("//")
+def audio_output_path(scene, stem: str, pack: bool) -> str:
+    """Where to write the synthesized WAV.
+
+    Packed audio goes to a fresh, uniquely named temporary file (deleted after
+    packing). Otherwise the file sits next to the .blend (or in Blender's temp
+    folder when unsaved); a file of that name that this scene did not write
+    itself is never overwritten.
+    """
+    safe = ("".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in stem) or "marble_music")[:80]
+    if pack or not bpy.data.is_saved:
+        folder = bpy.app.tempdir or tempfile.gettempdir()
     else:
-        folder = bpy.app.tempdir or os.path.expanduser("~")
-    return os.path.join(folder, f"{safe}_marbles.wav")
+        folder = bpy.path.abspath("//")
+    if pack:
+        handle, path = tempfile.mkstemp(prefix=f"{safe}_", suffix=".wav", dir=folder)
+        os.close(handle)
+        return path
+    path = os.path.join(folder, f"{safe}_marbles.wav")
+    counter = 2
+    while os.path.lexists(path) and os.path.realpath(path) != scene.get(AUDIO_FILE_PROP):
+        path = os.path.join(folder, f"{safe}_marbles_{counter}.wav")
+        counter += 1
+    return path
 
 
 def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
@@ -640,6 +671,7 @@ def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
     while channel in used:
         channel += 1
     strip = strips.new_sound(AUDIO_STRIP, path, channel, int(frame_start))
+    strip[TAG] = True
     if strip.sound is not None:
         strip.sound[TAG] = True
         if pack:
@@ -647,13 +679,13 @@ def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
     return strip
 
 
-def synthesize_audio(s, notes, lay, stem: str, progress=None) -> str:
+def synthesize_audio(scene, s, notes, lay, stem: str, progress=None) -> str:
     """Render the mallet track to a WAV file and return its path."""
     x_min, x_max = lay.x_range
     pans = [synth.pan_for_x(lay.keys[n.pitch].center[0], x_min, x_max) for n in notes]
     samples = synth.render(notes, pans=pans, sample_rate=SAMPLE_RATE, timbre=s.timbre, reverb=s.reverb,
                            volume=s.volume, progress=progress)
-    path = audio_output_path(s, stem)
+    path = audio_output_path(scene, stem, s.pack_audio)
     synth.write_wav(path, samples, SAMPLE_RATE)
     return path
 
@@ -681,7 +713,14 @@ def setup_audio(scene, s, tmap: TimeMap, wav_path, warnings: list):
             warnings.append("The audio file has no readable sound")
         return path
     add_audio_strip(scene, wav_path, tmap.frame0, pack=s.pack_audio)
-    if not s.pack_audio and not bpy.data.is_saved:
+    if s.pack_audio:
+        try:
+            os.remove(wav_path)  # the sound now lives inside the .blend
+        except OSError:
+            pass
+        return None
+    scene[AUDIO_FILE_PROP] = os.path.realpath(wav_path)
+    if not bpy.data.is_saved:
         warnings.append("Audio written to a temporary folder; save the .blend or enable Pack Audio to keep it")
     return wav_path
 
@@ -706,7 +745,7 @@ def _set_glare(node) -> None:
 
 
 def _remove_legacy_bloom(tree) -> None:
-    for node in [n for n in tree.nodes if n.name.startswith("MM ")]:
+    for node in [n for n in tree.nodes if n.get(TAG)]:
         inputs = [link.from_socket for link in node.inputs[0].links] if node.inputs else []
         outputs = [link.to_socket for link in node.outputs[0].links] if node.outputs else []
         tree.nodes.remove(node)
@@ -730,6 +769,7 @@ def setup_bloom(scene, warnings: list) -> None:
             layers.location = (-300, 0)
             glare = tree.nodes.new("CompositorNodeGlare")
             glare.name = "MM Bloom"
+            glare[TAG] = True
             _set_glare(glare)
             out = tree.nodes.new("NodeGroupOutput")
             out.location = (300, 0)
@@ -752,6 +792,7 @@ def setup_bloom(scene, warnings: list) -> None:
                 feed = layers.outputs["Image"]
             glare = tree.nodes.new("CompositorNodeGlare")
             glare.name = "MM Bloom"
+            glare[TAG] = True
             glare.location = (comp.location.x - 220, comp.location.y)
             _set_glare(glare)
             tree.links.new(feed, glare.inputs["Image"])
@@ -846,6 +887,13 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
     notes = sorted(notes, key=lambda n: (n.start, n.pitch))
     if not notes:
         raise ValueError("No notes to animate (check the selected tracks and time range)")
+    if len(notes) > MAX_NOTES:
+        raise ValueError(f"{len(notes):,} notes is too many (limit {MAX_NOTES:,}); "
+                         "pick a section with Start / End or fewer tracks")
+    length = max(n.end for n in notes)
+    if not math.isfinite(length) or notes[-1].start > MAX_SONG_SECONDS:
+        raise ValueError(f"The song runs {notes[-1].start / 60:.0f} minutes (limit {MAX_SONG_SECONDS // 60}); "
+                         "pick a section with Start / End")
     warnings = []
 
     def step(fraction):
@@ -869,7 +917,7 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
     # Render the audio first: if it fails, nothing in the scene has changed yet.
     wav_path = None
     if s.audio_mode == "SYNTH":
-        wav_path = synthesize_audio(s, notes, lay, stem, progress=lambda f: step(0.1 + 0.4 * f))
+        wav_path = synthesize_audio(scene, s, notes, lay, stem, progress=lambda f: step(0.1 + 0.4 * f))
     step(0.5)
 
     clear_generated(scene)

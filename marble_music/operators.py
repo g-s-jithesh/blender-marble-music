@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import os
 import traceback
+from collections import OrderedDict
 
 import bpy
 
 from . import builder, demo, midi, props
 
 SCENE_TAG = "mm_scene"
-_MIDI_CACHE = {}  # absolute path -> ((mtime_ns, size), MidiData)
+_MIDI_CACHE = OrderedDict()  # absolute path -> ((mtime_ns, size), MidiData), least recently used first
+_MIDI_CACHE_SIZE = 4
 
 
 def load_midi(path: str) -> midi.MidiData:
@@ -19,9 +21,13 @@ def load_midi(path: str) -> midi.MidiData:
     stamp = (stat.st_mtime_ns, stat.st_size)
     cached = _MIDI_CACHE.get(path)
     if cached and cached[0] == stamp:
+        _MIDI_CACHE.move_to_end(path)
         return cached[1]
     data = midi.read_midi(path)
     _MIDI_CACHE[path] = (stamp, data)
+    _MIDI_CACHE.move_to_end(path)
+    while len(_MIDI_CACHE) > _MIDI_CACHE_SIZE:
+        _MIDI_CACHE.popitem(last=False)
     return data
 
 
@@ -198,12 +204,22 @@ class MM_OT_video_output(bpy.types.Operator):
             ffmpeg.constant_rate_factor = "HIGH"
             ffmpeg.audio_codec = "AAC"
             ffmpeg.audio_bitrate = 192
-            render.filepath = "//marble_music_"
+            render.filepath = video_output_path()
         except (AttributeError, TypeError) as exc:
             self.report({"ERROR"}, f"Could not set video output: {exc}")
             return {"CANCELLED"}
-        self.report({"INFO"}, "Output set to MP4 (H.264 + AAC). Render > Render Animation to export")
+        where = "next to the .blend file" if bpy.data.is_saved else f"to {os.path.dirname(render.filepath)}"
+        self.report({"INFO"}, f"Output set to MP4 (H.264 + AAC) {where}. Render > Render Animation to export")
         return {"FINISHED"}
+
+
+def video_output_path() -> str:
+    """Next to the .blend file; for an unsaved file, the user's Videos folder (or home)."""
+    if bpy.data.is_saved:
+        return "//marble_music_"
+    home = os.path.expanduser("~")
+    videos = os.path.join(home, "Videos")
+    return os.path.join(videos if os.path.isdir(videos) else home, "marble_music_")
 
 
 CLASSES = (MM_OT_load_midi, MM_OT_generate, MM_OT_clear, MM_OT_video_output)
@@ -215,5 +231,6 @@ def register():
 
 
 def unregister():
+    _MIDI_CACHE.clear()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

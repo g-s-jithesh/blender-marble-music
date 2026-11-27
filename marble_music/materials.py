@@ -28,8 +28,11 @@ def _principled(mat):
     for node in mat.node_tree.nodes:
         if node.bl_idname == "ShaderNodeBsdfPrincipled":
             return node
-    node = mat.node_tree.nodes.new("ShaderNodeBsdfPrincipled")
-    out = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial")
+    nodes = mat.node_tree.nodes
+    node = nodes.new("ShaderNodeBsdfPrincipled")
+    out = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
+    if out is None:
+        out = nodes.new("ShaderNodeOutputMaterial")
     mat.node_tree.links.new(node.outputs[0], out.inputs["Surface"])
     return node
 

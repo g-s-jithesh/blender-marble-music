@@ -12,6 +12,8 @@ the animation sample-exactly.
 from __future__ import annotations
 
 import math
+import os
+import tempfile
 import wave
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
@@ -137,6 +139,8 @@ def render(
     """Render *notes* (objects with start, pitch, velocity) to a float32 (frames, 2) array."""
     if timbre not in TIMBRES:
         raise ValueError(f"unknown timbre {timbre!r}")
+    if sample_rate <= 0 or tail < 0:
+        raise ValueError("sample_rate must be positive and tail non-negative")
     tb = TIMBRES[timbre]
     sr = int(sample_rate)
     notes = list(notes)
@@ -190,17 +194,30 @@ def render(
 
 
 def write_wav(path: str, samples: np.ndarray, sample_rate: int = 48000) -> None:
-    """Write float samples (frames, channels) as 16-bit PCM WAV, chunk by chunk."""
+    """Write float samples (frames, channels) as 16-bit PCM WAV, chunk by chunk.
+
+    The data goes to a new temporary file that then replaces *path*, so a
+    symlink at *path* is replaced rather than followed, and a failed write
+    never leaves a half-written file behind.
+    """
     data = np.asarray(samples)
     if data.ndim == 1:
         data = data[:, None]
-    with wave.open(path, "wb") as fh:
-        fh.setnchannels(data.shape[1])
-        fh.setsampwidth(2)
-        fh.setframerate(int(sample_rate))
-        for a, b in _chunks(len(data)):
-            pcm = np.round(np.clip(data[a:b], -1.0, 1.0) * 32767.0).astype("<i2")
-            fh.writeframes(pcm.tobytes())
+    folder = os.path.dirname(os.path.abspath(path))
+    handle, tmp = tempfile.mkstemp(prefix=".mm_", suffix=".wav", dir=folder)
+    try:
+        with os.fdopen(handle, "wb") as raw, wave.open(raw, "wb") as fh:
+            fh.setnchannels(data.shape[1])
+            fh.setsampwidth(2)
+            fh.setframerate(int(sample_rate))
+            for a, b in _chunks(len(data)):
+                pcm = np.round(np.clip(data[a:b], -1.0, 1.0) * 32767.0).astype("<i2")
+                fh.writeframes(pcm.tobytes())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 __all__ = ["TIMBRES", "Timbre", "pan_for_x", "pitch_to_hz", "render", "write_wav"]
