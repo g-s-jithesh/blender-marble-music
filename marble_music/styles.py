@@ -38,7 +38,7 @@ CLASSIC = Style(
     description="Rainbow marimba, xylophone, arc or spiral, with pipes, a cannon, marble rain or bounce chains",
     preset=dict(
         layout="PIANO", key_width=0.22, key_gap=0.05, key_length=1.0, mode="PIPES",
-        camera_mode="ORBIT", key_bounce=0.02, ball_style="CHROME", glow_strength=12.0,
+        camera_mode="ORBIT", key_bounce=0.02, ball_style="CHROME", glow_strength=12.0, ball_radius=0.085,
     ),
 )
 
@@ -52,7 +52,7 @@ GLASS_KEYS = Style(
     modes=("DROP", "BOUNCE"),
     preset=dict(
         key_width=0.34, key_gap=0.035, key_length=0.9, mode="DROP", camera_mode="STATIC",
-        key_bounce=0.006, ball_style="CHROME", glow_strength=9.0, full_range=True,
+        key_bounce=0.006, ball_style="CHROME", glow_strength=9.0, full_range=True, ball_radius=0.115,
     ),
 )
 

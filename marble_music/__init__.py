@@ -8,7 +8,7 @@ every note; a built-in mallet synthesizer renders a matching audio track.
 bl_info = {
     "name": "Marble Music",
     "author": "Gopalan Srinivasan Jithesh",
-    "version": (1, 1, 0),
+    "version": (1, 1, 1),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Marble Music",
     "description": "Turn MIDI files into marble-music animations with synced audio",

@@ -99,8 +99,10 @@ def glass_key_material(glow_strength: float = 9.0):
     bsdf = _principled(mat)
     _set(bsdf, (0.24, 0.24, 0.25, 1.0), "Base Color")
     _set(bsdf, 1.0, "Transmission Weight", "Transmission")
-    _set(bsdf, 0.03, "Roughness")
+    _set(bsdf, 0.08, "Roughness")  # lightly frosted: catches the sheen light across the whole plate
     _set(bsdf, 1.5, "IOR")
+    _set(bsdf, 1.0, "Coat Weight", "Clearcoat")  # ...under a crisp, glassy top surface
+    _set(bsdf, 0.02, "Coat Roughness", "Clearcoat Roughness")
     emission_color = _socket(bsdf, "Emission Color", "Emission")
     if emission_color is not None:
         mat.node_tree.links.new(_object_color(mat), emission_color)
@@ -149,10 +151,10 @@ def marble_material(style: str):
         _set(bsdf, 0.6, "Emission Strength")
         _set(bsdf, 0.15, "Roughness")
         _set(bsdf, 1.0, "Coat Weight", "Clearcoat")
-    else:  # CHROME
-        _set(bsdf, (0.95, 0.95, 0.97, 1.0), "Base Color")
+    else:  # CHROME: slightly soft steel, so small spheres show a gradient, not a clipped white cap
+        _set(bsdf, (0.85, 0.87, 0.90, 1.0), "Base Color")
         _set(bsdf, 1.0, "Metallic")
-        _set(bsdf, 0.04, "Roughness")
+        _set(bsdf, 0.13, "Roughness")
     return mat
 
 
@@ -163,6 +165,30 @@ def solid_material(name: str, color, metallic: float = 0.0, roughness: float = 0
     _set(bsdf, metallic, "Metallic")
     _set(bsdf, roughness, "Roughness")
     mat.diffuse_color = (*color[:3], 1.0)  # viewport solid colour
+    return mat
+
+
+def wall_material():
+    """Dark satin slate with fine grain (world-space, so it never stretches on the huge wall plane)."""
+    mat = _new_material("MM Wall")
+    bsdf = _principled(mat)
+    _set(bsdf, (0.03, 0.03, 0.033, 1.0), "Base Color")
+    _set(bsdf, 0.5, "Roughness")  # satin: shows soft coloured reflections of the glowing plates
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    position = nodes.new("ShaderNodeNewGeometry")
+    position.location = (-900, -400)
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.location = (-700, -400)
+    noise.inputs["Scale"].default_value = 6.0
+    noise.inputs["Detail"].default_value = 4.0
+    bump = nodes.new("ShaderNodeBump")
+    bump.location = (-450, -400)
+    bump.inputs["Strength"].default_value = 0.08
+    bump.inputs["Distance"].default_value = 0.01
+    links.new(position.outputs["Position"], noise.inputs["Vector"])
+    links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    mat.diffuse_color = (0.03, 0.03, 0.033, 1.0)
     return mat
 
 
@@ -196,4 +222,5 @@ __all__ = [
     "launcher_material",
     "marble_material",
     "solid_material",
+    "wall_material",
 ]

@@ -772,7 +772,7 @@ def build_glass_scenery(lay, view, collection) -> None:
                       ((x0 + x1) / 2.0, wall_y, (z_lo + z_hi) / 2.0))
     wall.rotation_euler = (math.radians(90.0), 0.0, 0.0)  # face the camera (-Y)
     wall.scale = (width, z_hi - z_lo, 1.0)
-    _assign_material(wall.data, materials.solid_material("MM Wall", (0.03, 0.03, 0.033), 0.0, 0.8))
+    _assign_material(wall.data, materials.wall_material())
 
     bm = bmesh.new()
     for key in lay.keys.values():
@@ -798,13 +798,22 @@ def build_glass_stage(scene, lay, view, collection) -> None:
     top = max(k.center[2] for k in lay.keys.values())
     above = (view["top_z"] if view else top + 4.0) + 2.5
     row_y = 0.5 * (wall_y + min(k.center[1] - k.length / 2.0 for k in lay.keys.values()))
-    _area_light("MM Wall Wash", collection, (cx, wall_y - 1.6, above), (cx, wall_y, top - 0.5),
-                45.0 * width, width * 1.2, 0.6, (0.82, 0.88, 1.0))
+    wash = _area_light("MM Wall Wash", collection, (cx, wall_y - 1.6, above), (cx, wall_y, top - 0.5),
+                       45.0 * width, width * 0.8, 0.6, (0.82, 0.88, 1.0))
+    if hasattr(wash.data, "spread"):  # a narrower beam falls off towards the top and the corners
+        wash.data.spread = math.radians(70.0)
     _area_light("MM Key Light", collection, (cx, wall_y - 6.0, above + 2.0), (cx, row_y, top),
                 30.0 * width, width, 2.5, (1.0, 0.95, 0.88))
     # Lights the band of wall just above the row: the plates mirror it, so even unlit glass shows a sheen.
     _area_light("MM Sheen Light", collection, (cx, wall_y - 3.0, top + 1.6), (cx, wall_y, top + 0.35),
                 26.0 * width, width * 1.1, 1.0, (0.9, 0.93, 1.0))
+    # Low on the camera side: soft light on the underside of the marbles, so steel never goes black.
+    _area_light("MM Fill Light", collection, (cx, wall_y - 9.0, top - 2.0), (cx, row_y, top + 1.0),
+                6.0 * width, width * 0.9, 2.0, (0.8, 0.85, 1.0))
+    # Narrow strip just in front of and below the row: a thin highlight on every plate's front lip.
+    front_y = min(k.center[1] - k.length / 2.0 for k in lay.keys.values())
+    _area_light("MM Edge Light", collection, (cx, front_y - 1.2, top - 0.7), (cx, front_y, top),
+                4.0 * width, width * 1.05, 0.15, (1.0, 0.97, 0.92))
 
 
 def build_glass_camera(scene, view, collection, frame_end: int, mode: str):
