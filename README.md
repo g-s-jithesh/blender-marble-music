@@ -34,8 +34,10 @@ so you can render a finished video straight away.
 
 Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS).
 
-1. Download [`release/marble_music-1.0.0.zip`](release/marble_music-1.0.0.zip)
-   (or build it with `python tools/build_extension.py`).
+1. Download `marble_music-1.0.0.zip` from the
+   [latest release](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)
+   (also in [`release/`](release/marble_music-1.0.0.zip), or build it with
+   `python tools/build_extension.py`).
 2. In Blender: **Edit > Preferences > Get Extensions**, open the **v** menu
    (top right), choose **Install from Disk...** and pick the zip.
 
