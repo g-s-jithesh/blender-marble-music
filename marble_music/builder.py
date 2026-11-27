@@ -22,7 +22,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from . import layout as layout_mod
-from . import materials, physics, synth, vec
+from . import materials, physics, styles, synth, vec
 from .animation import TAG, TimeMap, arc_keys, ensure_fcurve, impulse_keys, write_keys
 from .materials import GLOW_PROP
 
@@ -53,27 +53,62 @@ class BuildResult:
 # --------------------------------------------------------------------------
 
 
+def style_of(s) -> styles.Style:
+    return styles.get(getattr(s, "style", None))
+
+
 def layout_params(s) -> layout_mod.LayoutParams:
-    return layout_mod.LayoutParams(
-        kind=s.layout,
+    style = style_of(s)
+    params = layout_mod.LayoutParams(
+        kind=style.layout or s.layout,
         full_range=s.full_range,
         key_width=s.key_width,
         key_gap=s.key_gap,
         key_length=s.key_length,
     )
+    for name, value in style.layout_overrides.items():
+        setattr(params, name, value)
+    return params
 
 
-def physics_params(s) -> physics.PhysicsParams:
-    return physics.PhysicsParams(
-        mode=s.mode,
+def physics_params(s, view=None, lay=None) -> physics.PhysicsParams:
+    """Planner settings. *view* (Glass Keys) lets marbles drop in from above the frame."""
+    style = style_of(s)
+    mode = s.mode if s.mode in style.modes else style.modes[0]
+    drop_height, drift = s.drop_height, 0.25
+    if style is styles.GLASS_KEYS:
+        # Start close enough to the plate's centre line that a marble never touches the wall.
+        drift = max(0.0, min(0.25, s.key_length / 2.0 + styles.GLASS_WALL_GAP - s.ball_radius - 0.03))
+        if view is not None and lay is not None and getattr(s, "drop_from_frame_top", True):
+            top = max(k.center[2] for k in lay.keys.values())
+            margin = 0.03 * (view["top_z"] - view["bottom_z"]) + 2.0 * s.ball_radius
+            drop_height = max(0.3, view["top_z"] + margin - (top + s.ball_radius))
+    extra = {"max_fall_time": styles.GLASS_FALL_TIME} if style is styles.GLASS_KEYS else {}
+    return physics.PhysicsParams(**extra,
+        mode=mode,
         gravity=s.gravity,
         flight_time=s.flight_time,
-        drop_height=s.drop_height,
+        drop_height=drop_height,
+        drop_drift=drift,
         ball_radius=s.ball_radius,
         restitution=s.restitution,
         min_gap=s.min_gap,
         max_gap=max(s.max_gap, s.min_gap + 0.05),
     )
+
+
+def plan_inputs(scene, s, pitches):
+    """Layout, planner settings and (Glass Keys) camera view, exactly as generate() uses them."""
+    lay = layout_mod.build_layout(pitches, layout_params(s))
+    view = None
+    if style_of(s) is styles.GLASS_KEYS:
+        # Wall behind the plates' back edges, and far enough back for the marble size.
+        backs = [k.center[1] + k.length / 2.0 for k in lay.keys.values()]
+        centres = [k.center[1] for k in lay.keys.values()]
+        lay.wall_y = max(max(backs) + styles.GLASS_WALL_GAP, max(centres) + s.ball_radius + 0.03)
+        view = glass_view(scene, lay, moving=s.camera_mode == "ORBIT")
+        lay.floor_z = min(lay.floor_z, view["bottom_z"] - 1.5)  # marbles leave through the bottom of frame
+    return lay, physics_params(s, view, lay), view
 
 
 def scene_fps(scene) -> float:
@@ -281,13 +316,20 @@ def clear_generated(scene) -> int:
 # --------------------------------------------------------------------------
 
 
-def build_keys(lay, colors, key_mat, collection) -> dict:
+def build_keys(lay, colors, key_mat, collection, pivot_back: bool = False) -> dict:
+    """One object per key. With *pivot_back* the origin sits on the back edge at mid-thickness
+    (the pin line), so a rotation about X flexes the plate like a cantilever."""
     objects = {}
     for pitch, key in sorted(lay.keys.items()):
         name = f"MM Key {layout_mod.note_name(pitch)}"
         mesh = bar_mesh(name, key.width, key.length, key.thickness)
+        location = key.center
+        if pivot_back:
+            mesh.transform(Matrix.Translation((0.0, -key.length / 2.0, key.thickness / 2.0)))
+            mesh.update()  # refresh cached bounds (camera fit, culling, bound_box)
+            location = (key.center[0], key.center[1] + key.length / 2.0, key.center[2] - key.thickness / 2.0)
         _assign_material(mesh, key_mat)
-        obj = new_object(name, mesh, collection, key.center)
+        obj = new_object(name, mesh, collection, location)
         obj.rotation_euler = (0.0, 0.0, key.yaw)
         obj.color = colors[pitch]
         obj[GLOW_PROP] = 0.0
@@ -474,7 +516,9 @@ def build_marbles(plan, colors, sphere, collection, tmap: TimeMap, color_by_note
 # --------------------------------------------------------------------------
 
 
-def animate_keys(key_objects: dict, plan, tmap: TimeMap, glow_decay: float, bounce: float) -> None:
+def animate_keys(key_objects: dict, plan, tmap: TimeMap, glow_decay: float, bounce: float,
+                 flex_lengths: dict | None = None) -> None:
+    """Glow, plus a struck key dipping (or, with *flex_lengths*, flexing about its back edge)."""
     tau = max(0.04, glow_decay)
     events = defaultdict(list)
     for hit in plan.hits:
@@ -494,7 +538,14 @@ def animate_keys(key_objects: dict, plan, tmap: TimeMap, glow_decay: float, boun
         write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
         if bounce > 0.0:
             frames, values = impulse_keys(hits, tmap, wobble, 0.3, "sum")  # < 4% left after 0.3 s
-            write_keys(ensure_fcurve(obj, "delta_location", 2, "Wobble"), frames, values, "LINEAR")
+            if flex_lengths is None:
+                write_keys(ensure_fcurve(obj, "delta_location", 2, "Wobble"), frames, values, "LINEAR")
+            else:
+                # Dip at the centre -> angle about the pin line, capped so the pins stay in the glass.
+                half = max(1e-3, flex_lengths[pitch] / 2.0)
+                limit = styles.GLASS_MAX_FLEX
+                angles = [max(-limit, min(limit, -v / half)) for v in values]
+                write_keys(ensure_fcurve(obj, "delta_rotation_euler", 0, "Flex"), frames, angles, "LINEAR")
 
 
 def animate_launchers(launcher_objects: dict, plan, tmap: TimeMap) -> None:
@@ -568,7 +619,7 @@ def flight_apex(plan, cap: float) -> float:
 
 
 def fit_camera(points, target, elevation: float, swing: float, lens: float, sensor: float,
-               aspect: float, margin: float = 0.9) -> float:
+               aspect: float, margin: float = 0.9, room_v: float = 1.0) -> float:
     """Distance from *target* at which every point stays in frame for all orbit angles."""
     if aspect >= 1.0:  # sensor_fit AUTO: the sensor spans the longer side of the frame
         tan_h = sensor / 2.0 / lens
@@ -576,6 +627,7 @@ def fit_camera(points, target, elevation: float, swing: float, lens: float, sens
     else:
         tan_v = sensor / 2.0 / lens
         tan_h = tan_v * aspect
+    tan_v *= room_v  # only part of the frame height is available (e.g. a row placed off-centre)
     up = Vector((0.0, 0.0, 1.0))
     need = 1.0
     for azimuth in {-swing, 0.0, swing}:
@@ -633,6 +685,147 @@ def build_camera(scene, lay, plan, collection, frame_end: int, mode: str):
     if mode == "ORBIT":
         fc = ensure_fcurve(pivot, "rotation_euler", 2, "Orbit")
         write_keys(fc, [1.0, float(frame_end)], [-swing, swing], "LINEAR")
+    scene.camera = camera
+    return camera
+
+
+def _render_aspect(scene) -> float:
+    render = scene.render
+    return (render.resolution_x * render.pixel_aspect_x) / max(1.0, render.resolution_y * render.pixel_aspect_y)
+
+
+def glass_wall_y(lay) -> float:
+    """Wall plane (set by plan_inputs, which also accounts for the marble size)."""
+    wall = getattr(lay, "wall_y", None)
+    if wall is not None:
+        return wall
+    return max(k.center[1] + k.length / 2.0 for k in lay.keys.values()) + styles.GLASS_WALL_GAP
+
+
+def glass_view(scene, lay, moving: bool = False) -> dict:
+    """Frontal camera with the row filling the width, sitting in the lower-middle third.
+
+    Returns location, aim target, and the heights where the top and bottom
+    edges of the frame cross the plane of the plates.
+    """
+    lens, sensor = styles.GLASS_LENS, 36.0
+    aspect = _render_aspect(scene)
+    elevation = math.radians(styles.GLASS_ELEVATION_DEG)
+    points = []
+    for key in lay.keys.values():
+        for corner in key.footprint():
+            points.append(corner)
+            points.append((corner[0], corner[1], corner[2] - key.thickness))
+    lo = [min(p[i] for p in points) for i in range(3)]
+    hi = [max(p[i] for p in points) for i in range(3)]
+    row = Vector(((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2]))
+    # Fill the width; and since the row sits below centre, fit its depth into the smaller room below it.
+    distance = fit_camera(points, row, elevation, 0.0, lens, sensor, aspect, margin=0.94,
+                          room_v=1.0 + styles.GLASS_ROW_NDC_Y - 0.05)
+    if aspect >= 1.0:
+        tan_v = sensor / 2.0 / lens / aspect
+    else:
+        tan_v = sensor / 2.0 / lens
+    out = Vector((0.0, -math.cos(elevation), math.sin(elevation)))
+    forward = -out
+    right = forward.cross(Vector((0.0, 0.0, 1.0))).normalized()
+    up = right.cross(forward)
+    location = row + out * distance
+    # Aim above the row so the row lands at GLASS_ROW_NDC_Y (below the frame centre).
+    target = row + up * (distance * -styles.GLASS_ROW_NDC_Y * tan_v)
+    # Frame edges where they cross the plates' plane, for the widest view the camera ever has
+    # (a moving camera starts farther back), so drops start and falls end out of shot.
+    widest = location + out * (styles.GLASS_PUSH_IN[0] * distance if moving else 0.0)
+    aim = (target - widest).normalized()
+    aim_up = right.cross(aim)
+    edges = {}
+    for name, sign in (("top_z", 1.0), ("bottom_z", -1.0)):
+        ray = aim + aim_up * (sign * tan_v)
+        t = (row.y - widest.y) / ray.y
+        edges[name] = widest.z + ray.z * t
+    half_width = tan_v * aspect * ((lo[1] + hi[1]) / 2.0 - widest.y)  # at the plates, for sizing the wall
+    return dict(location=location, target=target, distance=distance, lens=lens, out=out,
+                half_width=half_width, **edges)
+
+
+def _cylinder_into(bm, p1, p2, radius, segments=12):
+    a, b = Vector(p1), Vector(p2)
+    axis = b - a
+    rot = Vector((0.0, 0.0, 1.0)).rotation_difference(axis.normalized()).to_matrix().to_4x4()
+    matrix = Matrix.Translation((a + b) / 2.0) @ rot
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segments, radius1=radius,
+                          radius2=radius, depth=axis.length, matrix=matrix)
+
+
+def build_glass_scenery(lay, view, collection) -> None:
+    """The wall the plates hang from, and two dark metal pins (with wall rosettes) per plate."""
+    wall_y = glass_wall_y(lay)
+    x0, x1 = lay.x_range
+    if view is not None:  # comfortably larger than the widest frame
+        span = view["top_z"] - view["bottom_z"]
+        z_lo, z_hi = view["bottom_z"] - span - 10.0, view["top_z"] + span + 10.0
+        width = max(x1 - x0, 2.0 * view["half_width"]) * 3.0 + 40.0
+    else:
+        top = max(k.center[2] for k in lay.keys.values())
+        z_lo, z_hi, width = top - 40.0, top + 40.0, x1 - x0 + 80.0
+    wall = new_object("MM Wall", plane_mesh("MM Wall", 1.0), collection,
+                      ((x0 + x1) / 2.0, wall_y, (z_lo + z_hi) / 2.0))
+    wall.rotation_euler = (math.radians(90.0), 0.0, 0.0)  # face the camera (-Y)
+    wall.scale = (width, z_hi - z_lo, 1.0)
+    _assign_material(wall.data, materials.solid_material("MM Wall", (0.03, 0.03, 0.033), 0.0, 0.8))
+
+    bm = bmesh.new()
+    for key in lay.keys.values():
+        back = key.center[1] + key.length / 2.0
+        z = key.center[2] - key.thickness / 2.0
+        for side in (-1.0, 1.0):
+            x = key.center[0] + side * 0.3 * key.width
+            _cylinder_into(bm, (x, wall_y, z), (x, back - styles.GLASS_PIN_INSET, z), styles.GLASS_PIN_RADIUS)
+            _cylinder_into(bm, (x, wall_y, z), (x, wall_y - 0.008, z), styles.GLASS_PIN_RADIUS * 2.4, 16)
+    for face in bm.faces:
+        face.smooth = abs(face.normal.y) < 0.5
+    pins = new_object("MM Mounting Pins", _mesh_from_bmesh("MM Mounting Pins", bm), collection)
+    _assign_material(pins.data, materials.solid_material("MM Pin Metal", (0.02, 0.02, 0.022), 1.0, 0.32))
+
+
+def build_glass_stage(scene, lay, view, collection) -> None:
+    """Soft wash on the wall from above the frame, a key light on the plates, and a sheen light whose
+    reflection makes unlit glass visible. Lights never render, and none lights the wall with a hard edge."""
+    materials.dark_world(scene)
+    wall_y = glass_wall_y(lay)
+    x0, x1 = lay.x_range
+    cx, width = (x0 + x1) / 2.0, max(3.0, x1 - x0)
+    top = max(k.center[2] for k in lay.keys.values())
+    above = (view["top_z"] if view else top + 4.0) + 2.5
+    row_y = 0.5 * (wall_y + min(k.center[1] - k.length / 2.0 for k in lay.keys.values()))
+    _area_light("MM Wall Wash", collection, (cx, wall_y - 1.6, above), (cx, wall_y, top - 0.5),
+                45.0 * width, width * 1.2, 0.6, (0.82, 0.88, 1.0))
+    _area_light("MM Key Light", collection, (cx, wall_y - 6.0, above + 2.0), (cx, row_y, top),
+                30.0 * width, width, 2.5, (1.0, 0.95, 0.88))
+    # Lights the band of wall just above the row: the plates mirror it, so even unlit glass shows a sheen.
+    _area_light("MM Sheen Light", collection, (cx, wall_y - 3.0, top + 1.6), (cx, wall_y, top + 0.35),
+                26.0 * width, width * 1.1, 1.0, (0.9, 0.93, 1.0))
+
+
+def build_glass_camera(scene, view, collection, frame_end: int, mode: str):
+    data = bpy.data.cameras.new("MM Camera")
+    data[TAG] = True
+    data.lens = view["lens"]
+    data.sensor_fit = "AUTO"
+    data.clip_end = 1000.0
+    camera = new_object("MM Camera", data, collection, view["location"])
+    target = new_object("MM Camera Target", None, collection, view["target"])
+    target.empty_display_size = 0.2
+    track = camera.constraints.new("TRACK_TO")
+    track.target = target
+    track.track_axis = "TRACK_NEGATIVE_Z"
+    track.up_axis = "UP_Y"
+    if mode == "ORBIT":  # a straight row stays straight: a slow push-in instead of an orbit
+        start = view["location"] + view["out"] * (styles.GLASS_PUSH_IN[0] * view["distance"])
+        end = view["location"] + view["out"] * (styles.GLASS_PUSH_IN[1] * view["distance"])
+        for axis in range(3):
+            write_keys(ensure_fcurve(camera, "location", axis, "Push In"), [1.0, float(frame_end)],
+                       [start[axis], end[axis]], "LINEAR")
     scene.camera = camera
     return camera
 
@@ -837,7 +1030,7 @@ def configure_scene(scene, s, frame_end: int, warnings: list) -> None:
 # --------------------------------------------------------------------------
 
 
-def _build(scene, s, notes, lay, prm, plan, tmap, frame_end, wav_path, warnings, step):
+def _build(scene, s, notes, lay, prm, plan, tmap, frame_end, wav_path, warnings, step, view=None):
     root = bpy.data.collections.new(ROOT_NAME)
     root[TAG] = True
     scene.collection.children.link(root)
@@ -848,34 +1041,47 @@ def _build(scene, s, notes, lay, prm, plan, tmap, frame_end, wav_path, warnings,
         root.children.link(coll)
         colls[name] = coll
 
+    style = style_of(s)
     colors = key_colors(lay.keys, s.color_mode, tuple(s.key_color), notes)
-    key_mat = materials.key_material(s.glow_strength, base_glow=0.04)
-    cyl = cylinder_mesh("MM Cylinder")
-    frame_mat = materials.solid_material("MM Frame", (0.03, 0.03, 0.035), 0.6, 0.35)
-    brass = materials.solid_material("MM Brass", (0.85, 0.6, 0.3), 0.75, 0.3)
-    cyl.materials.append(frame_mat)  # default for cylinders; objects override per slot
-
-    key_objects = build_keys(lay, colors, key_mat, colls["Instrument"])
-    if s.resonators:
-        build_resonators(lay, cyl, brass, colls["Instrument"])
-    if s.show_frame and lay.kind in ("PIANO", "LINE"):
-        build_frame(lay, cyl, frame_mat, colls["Instrument"])
-    launcher_mat = materials.launcher_material()
-    launchers = build_launchers(lay, plan, prm, colors, cyl, launcher_mat, frame_mat, colls["Launchers"],
-                                s.key_width + s.key_gap)
+    if style is styles.GLASS_KEYS:
+        key_objects = build_keys(lay, colors, materials.glass_key_material(s.glow_strength), colls["Instrument"],
+                                 pivot_back=True)
+        build_glass_scenery(lay, view, colls["Instrument"])
+        launchers = {}
+    else:
+        key_mat = materials.key_material(s.glow_strength, base_glow=0.04)
+        cyl = cylinder_mesh("MM Cylinder")
+        frame_mat = materials.solid_material("MM Frame", (0.03, 0.03, 0.035), 0.6, 0.35)
+        brass = materials.solid_material("MM Brass", (0.85, 0.6, 0.3), 0.75, 0.3)
+        cyl.materials.append(frame_mat)  # default for cylinders; objects override per slot
+        key_objects = build_keys(lay, colors, key_mat, colls["Instrument"])
+        if s.resonators:
+            build_resonators(lay, cyl, brass, colls["Instrument"])
+        if s.show_frame and lay.kind in ("PIANO", "LINE"):
+            build_frame(lay, cyl, frame_mat, colls["Instrument"])
+        launcher_mat = materials.launcher_material()
+        launchers = build_launchers(lay, plan, prm, colors, cyl, launcher_mat, frame_mat, colls["Launchers"],
+                                    s.key_width + s.key_gap)
     step(0.6)
 
     sphere = sphere_mesh("MM Marble", prm.ball_radius)
     _assign_material(sphere, materials.marble_material(s.ball_style))
     marble_objects = build_marbles(plan, colors, sphere, colls["Marbles"], tmap, s.ball_style == "NOTE")
-    animate_keys(key_objects, plan, tmap, s.glow_decay, s.key_bounce)
+    flex = {p: k.length for p, k in lay.keys.items()} if style is styles.GLASS_KEYS else None
+    animate_keys(key_objects, plan, tmap, s.glow_decay, s.key_bounce, flex)
     animate_launchers(launchers, plan, tmap)
     step(0.85)
 
     if s.stage:
-        build_stage(scene, lay, colls["Stage"])
+        if style is styles.GLASS_KEYS:
+            build_glass_stage(scene, lay, view, colls["Stage"])
+        else:
+            build_stage(scene, lay, colls["Stage"])
     if s.camera_mode != "NONE":
-        build_camera(scene, lay, plan, colls["Stage"], frame_end, s.camera_mode)
+        if view is not None:
+            build_glass_camera(scene, view, colls["Stage"], frame_end, s.camera_mode)
+        else:
+            build_camera(scene, lay, plan, colls["Stage"], frame_end, s.camera_mode)
     audio_path = setup_audio(scene, s, tmap, wav_path, warnings)
     configure_scene(scene, s, frame_end, warnings)
     return key_objects, marble_objects, audio_path
@@ -900,14 +1106,18 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
         if progress:
             progress(fraction)
 
-    lay = layout_mod.build_layout({n.pitch for n in notes}, layout_params(s))
-    prm = physics_params(s)
-    plan = physics.plan_marbles(notes, lay, prm)
-    step(0.1)
-
     if s.fps != "KEEP":
         scene.render.fps = int(s.fps)
         scene.render.fps_base = 1.0
+
+    lay, prm, view = plan_inputs(scene, s, {n.pitch for n in notes})
+    style = style_of(s)
+    if s.mode not in style.modes:
+        warnings.append(f"{style.label} has no room for {styles.MODE_LABELS[s.mode]}; "
+                        f"built with {styles.MODE_LABELS[prm.mode]}")
+    plan = physics.plan_marbles(notes, lay, prm)
+    step(0.1)
+
     fps = scene_fps(scene)
     lead = max(0.5, -plan.start + 0.5)
     tmap = TimeMap(1 + math.ceil(lead * fps), fps)
@@ -923,7 +1133,7 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
     clear_generated(scene)
     try:
         key_objects, marble_objects, audio_path = _build(scene, s, notes, lay, prm, plan, tmap, frame_end,
-                                                         wav_path, warnings, step)
+                                                         wav_path, warnings, step, view)
     except Exception:
         clear_generated(scene)  # never leave a half-built scene behind
         raise

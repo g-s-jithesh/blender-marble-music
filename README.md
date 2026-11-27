@@ -30,13 +30,25 @@ so you can render a finished video straight away.
   "Marble Music" collection (by default in its own scene). Regenerating
   replaces it and never touches your own objects.
 
+## Styles
+
+Pick a **Style** at the top of the panel; it applies sensible settings for that
+look, which you can then tweak.
+
+| Style | Look |
+| --- | --- |
+| **Classic Marimba** | Rainbow marimba (or xylophone row, arc, spiral) with brass resonators; pipes, cannon, marble rain or bounce chains |
+| **The Track (Glass Keys)** | A straight row of thin smoked-glass plates cantilevered from a wall on dark metal pins, across the lower-middle third of a frontal frame. Marbles drop in from above the frame (or hop along the row) and bounce away from the wall |
+
+![The Track (Glass Keys)](docs/preview_glass_keys.png)
+
 ## Install
 
 Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS).
 
-1. Download `marble_music-1.0.1.zip` from the
+1. Download `marble_music-1.1.0.zip` from the
    [latest release](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)
-   (also in [`release/`](release/marble_music-1.0.1.zip), or build it with
+   (also in [`release/`](release/marble_music-1.1.0.zip), or build it with
    `python tools/build_extension.py`).
 2. In Blender: **Edit > Preferences > Get Extensions**, open the **v** menu
    (top right), choose **Install from Disk...** and pick the zip.
@@ -46,7 +58,7 @@ Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS)
 1. In the 3D Viewport press **N** and open the **Marble Music** tab.
 2. Pick a `.mid` file and press **Load MIDI**, then tick the tracks you want.
    Or set the source to **Demo Song** (Bach's Prelude in C).
-3. Choose a layout under **Instrument** and a mode under **Marbles**.
+3. Pick a **Style**, then fine-tune the **Instrument** and **Marbles** panels.
 4. Press **Generate Marble Music**. A new scene is built and the viewport
    switches to the camera.
 5. Press **Space** to play: audio is synced to the animation.
@@ -86,7 +98,7 @@ Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS)
 pip install bpy==5.2.2 numpy pytest mido   # bpy 5.2 needs Python 3.13
 python -m pytest tests -q                  # ~1,100 unit, fuzz and headless Blender tests
 python tools/render_preview.py renders --layout ARC --mode CANNON --times 6
-python tools/build_extension.py            # -> dist/marble_music-1.0.1.zip
+python tools/build_extension.py            # -> dist/marble_music-1.1.0.zip
 ```
 
 The planning code (`midi`, `layout`, `physics`, `synth`, `demo`) is pure

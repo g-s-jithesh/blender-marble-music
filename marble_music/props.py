@@ -15,7 +15,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from . import synth
+from . import styles, synth
 
 LAYOUTS = [
     ("PIANO", "Marimba", "Two rows like a real marimba: naturals in front, raised sharps and flats behind"),
@@ -41,7 +41,7 @@ BALLS = [
     ("NOTE", "Note Colour", "Marbles take the colour of the key they strike"),
 ]
 CAMERAS = [
-    ("ORBIT", "Slow Orbit", "Camera swings gently around the instrument"),
+    ("ORBIT", "Moving", "Camera swings gently around the instrument (Glass Keys: slow push-in)"),
     ("STATIC", "Static", "Fixed camera"),
     ("NONE", "None", "Do not create a camera"),
 ]
@@ -61,6 +61,16 @@ SOURCES = [
     ("DEMO", "Demo Song", "Bach: Prelude in C major, BWV 846 (opening)"),
 ]
 TIMBRE_ITEMS = [(key, t.label, f"{t.label} timbre") for key, t in synth.TIMBRES.items()]
+STYLE_ITEMS = [(st.id, st.label, st.description) for st in styles.STYLES.values()]
+
+
+def _style_changed(self, context):
+    """Picking a different style applies its preset (sizes, marble mode, camera...)."""
+    if self.style_applied == self.style:  # re-picking the current style keeps the user's tweaks
+        return
+    self.style_applied = self.style
+    for name, value in styles.get(self.style).preset.items():
+        setattr(self, name, value)
 
 
 class MM_TrackItem(bpy.types.PropertyGroup):
@@ -78,6 +88,11 @@ def _drums_changed(self, context):
 
 
 class MM_Settings(bpy.types.PropertyGroup):
+    style: EnumProperty(name="Style", items=STYLE_ITEMS, default="CLASSIC", update=_style_changed,
+                        description="Look of the whole scene; picking one applies its recommended settings")
+    style_applied: StringProperty(default="CLASSIC", options={"HIDDEN"},
+                                  description="Style whose preset was last applied")
+
     # Source -------------------------------------------------------------
     source: EnumProperty(name="Source", items=SOURCES, default="MIDI")
     midi_path: StringProperty(name="MIDI File", subtype="FILE_PATH", description="Standard MIDI file (.mid)")
@@ -104,7 +119,8 @@ class MM_Settings(bpy.types.PropertyGroup):
     key_width: FloatProperty(name="Key Width", default=0.22, min=0.05, max=1.0, unit="LENGTH")
     key_gap: FloatProperty(name="Key Gap", default=0.05, min=0.0, max=0.5, unit="LENGTH")
     key_length: FloatProperty(name="Key Length", default=1.0, min=0.2, max=4.0, unit="LENGTH",
-                              description="Length of the lowest key; higher keys get shorter")
+                              description="Length of the lowest key; higher keys get shorter "
+                                          "(Glass Keys: every plate)")
     resonators: BoolProperty(name="Resonator Tubes", default=True)
     show_frame: BoolProperty(name="Frame", default=True, description="Rails and legs (Marimba and Row layouts)")
     color_mode: EnumProperty(name="Colours", items=COLORS, default="RAINBOW")
@@ -116,6 +132,9 @@ class MM_Settings(bpy.types.PropertyGroup):
     flight_time: FloatProperty(name="Flight Time", default=0.9, min=0.2, max=4.0, unit="TIME_ABSOLUTE",
                                description="Seconds from launch to strike")
     drop_height: FloatProperty(name="Drop Height", default=2.6, min=0.3, max=30.0, unit="LENGTH")
+    drop_from_frame_top: BoolProperty(name="Drop From Above Frame", default=True,
+                                      description="Glass Keys: marbles start just above the top of the camera "
+                                                  "frame (otherwise Drop Height is used)")
     gravity: FloatProperty(name="Gravity", default=9.81, min=0.5, max=50.0, unit="ACCELERATION")
     ball_radius: FloatProperty(name="Marble Size", default=0.085, min=0.01, max=0.5, unit="LENGTH")
     restitution: FloatProperty(name="Bounciness", default=0.6, min=0.0, max=1.0,
@@ -154,9 +173,11 @@ class MM_Settings(bpy.types.PropertyGroup):
 
 def copy_settings(src, dst) -> None:
     """Copy every setting (including the track list) from one scene to another."""
+    dst.style = src.style  # first: its update applies a preset the copies below then override
+    dst.style_applied = src.style_applied
     for prop in src.bl_rna.properties:
         name = prop.identifier
-        if name in ("rna_type", "name", "tracks") or prop.is_readonly:
+        if name in ("rna_type", "name", "tracks", "style", "style_applied") or prop.is_readonly:
             continue
         setattr(dst, name, getattr(src, name))
     dst.tracks.clear()

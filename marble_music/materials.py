@@ -93,6 +93,28 @@ def key_material(glow_strength: float = 12.0, base_glow: float = 0.15):
     return mat
 
 
+def glass_key_material(glow_strength: float = 9.0):
+    """Thin smoked glass that flashes in the key's colour when struck."""
+    mat = _new_material("MM Smoked Glass")
+    bsdf = _principled(mat)
+    _set(bsdf, (0.24, 0.24, 0.25, 1.0), "Base Color")
+    _set(bsdf, 1.0, "Transmission Weight", "Transmission")
+    _set(bsdf, 0.03, "Roughness")
+    _set(bsdf, 1.5, "IOR")
+    emission_color = _socket(bsdf, "Emission Color", "Emission")
+    if emission_color is not None:
+        mat.node_tree.links.new(_object_color(mat), emission_color)
+    strength = _socket(bsdf, "Emission Strength")
+    if strength is not None:
+        mat.node_tree.links.new(_glow_strength(mat, glow_strength, 0.0), strength)
+    if hasattr(mat, "use_raytrace_refraction"):
+        mat.use_raytrace_refraction = True
+    if hasattr(mat, "thickness_mode"):  # EEVEE: refract like a thin flat plate
+        mat.thickness_mode = "SLAB"
+    mat.diffuse_color = (0.1, 0.1, 0.11, 0.6)
+    return mat
+
+
 def launcher_material(glow_strength: float = 6.0):
     mat = _new_material("MM Launcher")
     bsdf = _principled(mat)
@@ -169,6 +191,7 @@ def dark_world(scene, color=(0.012, 0.014, 0.022), strength: float = 1.0):
 __all__ = [
     "GLOW_PROP",
     "dark_world",
+    "glass_key_material",
     "key_material",
     "launcher_material",
     "marble_material",

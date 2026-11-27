@@ -32,6 +32,7 @@ class MM_PT_main(_Panel, bpy.types.Panel):
     def draw(self, context):
         s = context.scene.marble_music
         layout = self.layout
+        layout.prop(s, "style")
         layout.row().prop(s, "source", expand=True)
         if s.source == "MIDI":
             layout.prop(s, "midi_path", text="")
@@ -84,7 +85,11 @@ class MM_PT_instrument(_SubPanel, bpy.types.Panel):
 
     def draw(self, context):
         layout, s = self.setup(context)
-        layout.prop(s, "layout")
+        glass = s.style == "GLASS_KEYS"
+        if glass:
+            layout.label(text="Smoked-glass plates on a wall", icon="INFO")
+        else:
+            layout.prop(s, "layout")
         layout.prop(s, "color_mode")
         if s.color_mode == "SINGLE":
             layout.prop(s, "key_color")
@@ -93,9 +98,10 @@ class MM_PT_instrument(_SubPanel, bpy.types.Panel):
         col.prop(s, "key_gap")
         col.prop(s, "key_length")
         layout.prop(s, "full_range")
-        layout.prop(s, "resonators")
-        if s.layout in ("PIANO", "LINE"):
-            layout.prop(s, "show_frame")
+        if not glass:
+            layout.prop(s, "resonators")
+            if s.layout in ("PIANO", "LINE"):
+                layout.prop(s, "show_frame")
 
 
 class MM_PT_marbles(_SubPanel, bpy.types.Panel):
@@ -104,11 +110,17 @@ class MM_PT_marbles(_SubPanel, bpy.types.Panel):
 
     def draw(self, context):
         layout, s = self.setup(context)
+        glass = s.style == "GLASS_KEYS"
         layout.prop(s, "mode")
-        if s.mode in ("PIPES", "CANNON"):
+        if glass and s.mode in ("PIPES", "CANNON"):
+            layout.label(text="The wall leaves no room: uses Marble Rain", icon="ERROR")
+        if s.mode in ("PIPES", "CANNON") and not glass:
             layout.prop(s, "flight_time")
         else:
-            layout.prop(s, "drop_height")
+            if glass:
+                layout.prop(s, "drop_from_frame_top")
+            if not (glass and s.drop_from_frame_top):
+                layout.prop(s, "drop_height")
         if s.mode == "BOUNCE":
             col = layout.column(align=True)
             col.prop(s, "min_gap")
