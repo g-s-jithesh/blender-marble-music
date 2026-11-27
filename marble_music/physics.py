@@ -38,7 +38,7 @@ class PhysicsParams:
     flight_time: float = 0.9  # PIPES / CANNON: seconds from launch to strike
     drop_height: float = 2.6  # DROP / BOUNCE start: height above the key
     drop_drift: float = 0.25  # DROP: sideways drift so marbles fall in on a curve
-    ball_radius: float = 0.07
+    ball_radius: float = 0.085
     restitution: float = 0.6  # fraction of vertical speed kept when bouncing off
     min_bounce_speed: float = 2.2  # m/s up after a strike (scaled with gravity)
     exit_margin: float = 0.12  # extra clearance when leaving the instrument

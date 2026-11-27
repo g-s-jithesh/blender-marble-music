@@ -16,41 +16,35 @@ bl_info = {
     "category": "Animation",
 }
 
-import importlib
-import sys
+if "_MODULES" in globals():
+    # Blender's "Reload Scripts" re-runs this file in the same namespace:
+    # refresh the submodules too, in dependency order.
+    import importlib
 
-try:
-    import bpy  # noqa: F401
-except ImportError:  # imported outside Blender, e.g. by the unit tests
-    bpy = None
+    _MODULES = [importlib.reload(module) for module in _MODULES]
+else:
+    from . import vec, midi, layout, physics, synth, demo
 
-# Pure-Python modules first, then the ones that need Blender.
-_MODULE_NAMES = (
-    "vec", "midi", "layout", "physics", "synth", "demo",
-    "animation", "materials", "builder", "props", "operators", "ui",
-)
-_loaded = []
+    _MODULES = [vec, midi, layout, physics, synth, demo]
+    try:
+        import bpy  # noqa: F401
+    except ImportError:  # imported outside Blender, e.g. by the unit tests
+        bpy = None
+    if bpy is not None:
+        from . import animation, materials, builder, props, operators, ui
+
+        _MODULES += [animation, materials, builder, props, operators, ui]
 
 
-def _load_modules():
-    """Import (or re-import, for Blender's Reload Scripts) every submodule."""
-    modules = []
-    for name in _MODULE_NAMES:
-        full_name = f"{__name__}.{name}"
-        module = sys.modules.get(full_name)
-        modules.append(importlib.reload(module) if module else importlib.import_module(full_name))
-    return modules
+def _registrable():
+    return [m for m in _MODULES if hasattr(m, "register")]
 
 
 def register():
-    _loaded[:] = _load_modules()
-    for module in _loaded:
-        if hasattr(module, "register"):
-            module.register()
+    for module in _registrable():
+        module.register()
 
 
 def unregister():
-    for module in reversed(_loaded):
-        if hasattr(module, "unregister"):
-            module.unregister()
-    _loaded.clear()
+    for module in reversed(_registrable()):
+        module.unregister()

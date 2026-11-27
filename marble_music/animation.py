@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Keyframe helpers that work across Blender 4.2 - 5.x.
+
+* ``ensure_fcurve`` handles both the layered Action API (4.4+, required in
+  5.x) and the legacy ``Action.fcurves`` API.
+* ``write_keys`` bulk-writes keyframes with ``foreach_set`` (fast for tens of
+  thousands of keys) including FREE Bezier handles.
+* ``arc_keys`` turns ballistic arcs into Bezier keys whose handles reproduce
+  each parabola exactly: a cubic Bezier with control points at 1/3 and 2/3 of
+  the segment (in time) is a degree-elevated quadratic, so evaluating the
+  F-Curve gives the true position at every frame and sub-frame.
+* ``impulse_keys`` samples decaying responses (key glow, key wobble,
+  launcher recoil) once per frame.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Callable, Iterable, Sequence
+
+import bpy
+
+TAG = "mm_generated"
+
+
+def _enum_values(prop: str) -> dict:
+    return {item.identifier: item.value for item in bpy.types.Keyframe.bl_rna.properties[prop].enum_items}
+
+
+_INTERP = None
+_HANDLE = None
+
+
+def _tables():
+    global _INTERP, _HANDLE
+    if _INTERP is None:
+        _INTERP = _enum_values("interpolation")
+        _HANDLE = _enum_values("handle_left_type")
+    return _INTERP, _HANDLE
+
+
+def ensure_action(id_data, name: str):
+    anim = id_data.animation_data or id_data.animation_data_create()
+    if anim.action is None:
+        action = bpy.data.actions.new(name)
+        action[TAG] = True
+        anim.action = action
+    return anim.action
+
+
+def ensure_fcurve(id_data, data_path: str, index: int = 0, group: str = ""):
+    """F-Curve for ``id_data.<data_path>[index]``, created if needed."""
+    action = ensure_action(id_data, f"MM {id_data.name}")
+    ensure = getattr(action, "fcurve_ensure_for_datablock", None)
+    if ensure is not None:  # Blender 4.4+ layered actions
+        return ensure(id_data, data_path, index=index, group_name=group)
+    fcurves = action.fcurves  # Blender 4.2 / 4.3
+    fcurve = fcurves.find(data_path, index=index)
+    if fcurve is None:
+        fcurve = fcurves.new(data_path, index=index, action_group=group)
+    return fcurve
+
+
+def iter_fcurves(action) -> Iterable:
+    """Every F-Curve of an action, for layered and legacy actions alike."""
+    layers = getattr(action, "layers", None)
+    if layers is not None and len(layers):
+        for layer in layers:
+            for strip in layer.strips:
+                for bag in getattr(strip, "channelbags", ()):
+                    yield from bag.fcurves
+    elif hasattr(action, "fcurves"):
+        yield from action.fcurves
+
+
+def find_fcurve(id_data, data_path: str, index: int = 0):
+    anim = id_data.animation_data
+    if anim is None or anim.action is None:
+        return None
+    for fcurve in iter_fcurves(anim.action):
+        if fcurve.data_path == data_path and fcurve.array_index == index:
+            return fcurve
+    return None
+
+
+def write_keys(
+    fcurve,
+    frames: Sequence[float],
+    values: Sequence[float],
+    interpolations: Sequence[str] | str = "LINEAR",
+    handles_left: Sequence[tuple] | None = None,
+    handles_right: Sequence[tuple] | None = None,
+) -> None:
+    """Replace all keys of *fcurve*. Handles, when given, are made FREE."""
+    interp_ids, handle_ids = _tables()
+    n = len(frames)
+    points = fcurve.keyframe_points
+    points.clear()
+    if n == 0:
+        return
+    points.add(n)
+    co = [0.0] * (2 * n)
+    co[0::2] = frames
+    co[1::2] = values
+    points.foreach_set("co", co)
+    if isinstance(interpolations, str):
+        interp = [interp_ids[interpolations]] * n
+    else:
+        interp = [interp_ids[name] for name in interpolations]
+    try:
+        points.foreach_set("interpolation", interp)
+    except (TypeError, AttributeError):  # very old builds: no foreach on enums
+        names = {v: k for k, v in interp_ids.items()}
+        for point, value in zip(points, interp):
+            point.interpolation = names[value]
+    if handles_left is not None and handles_right is not None:
+        free = [handle_ids["FREE"]] * n
+        try:
+            points.foreach_set("handle_left_type", free)
+            points.foreach_set("handle_right_type", free)
+        except (TypeError, AttributeError):
+            for point in points:
+                point.handle_left_type = point.handle_right_type = "FREE"
+        points.foreach_set("handle_left", [c for h in handles_left for c in h])
+        points.foreach_set("handle_right", [c for h in handles_right for c in h])
+    fcurve.update()
+
+
+class TimeMap:
+    """Seconds of song time to scene frames: frame = frame0 + t * fps."""
+
+    def __init__(self, frame0: int, fps: float):
+        self.frame0 = frame0
+        self.fps = fps
+
+    def frame(self, t: float) -> float:
+        return self.frame0 + t * self.fps
+
+    def time(self, frame: float) -> float:
+        return (frame - self.frame0) / self.fps
+
+
+def arc_keys(arcs: Sequence, axis: int, tmap: TimeMap):
+    """Keys for one axis of a chain of contiguous arcs (one marble life).
+
+    Returns (frames, values, interpolations, handles_left, handles_right).
+    The last key is CONSTANT so a pooled marble holds still until its next life.
+    """
+    frames, values, interps, left, right = [], [], [], [], []
+    for i, arc in enumerate(arcs):
+        f0, f1 = tmap.frame(arc.t0), tmap.frame(arc.t1)
+        third_f = (f1 - f0) / 3.0
+        third_t = (arc.t1 - arc.t0) / 3.0
+        p0, v0 = arc.p0[axis], arc.v0[axis]
+        if i == 0:
+            frames.append(f0)
+            values.append(p0)
+            interps.append("BEZIER")
+            left.append((f0 - 1.0, p0))
+        right.append((f0 + third_f, p0 + v0 * third_t))
+        p1, v1 = arc.p1[axis], arc.v1[axis]
+        frames.append(f1)
+        values.append(p1)
+        interps.append("BEZIER")
+        left.append((f1 - third_f, p1 - v1 * third_t))
+    right.append((frames[-1] + 1.0, values[-1]))
+    interps[-1] = "CONSTANT"
+    return frames, values, interps, left, right
+
+
+def impulse_keys(
+    events: Iterable[tuple],
+    tmap: TimeMap,
+    response: Callable[[float], float],
+    window: float,
+    combine: str = "max",
+    base: float = 0.0,
+):
+    """Sample ``base + combine(weight * response(t - t_event))`` once per frame.
+
+    *events* are (time_s, weight). Only frames near events get keys; the value
+    is exactly *base* between them. Returns (frames, values) for LINEAR keys.
+    """
+    eps = 1e-9  # an event exactly on a frame shows on that frame despite float rounding
+    acc = {}
+    for t_event, weight in events:
+        first = math.ceil(tmap.frame(t_event) - 1e-6) - 1  # last frame strictly before the event
+        last = math.ceil(tmap.frame(t_event + window)) + 1
+        for frame in range(first, last + 1):
+            dt = tmap.time(frame) - t_event
+            value = weight * response(max(0.0, dt)) if -eps <= dt <= window else 0.0
+            if combine == "max":
+                acc[frame] = max(acc.get(frame, 0.0), value)
+            else:
+                acc[frame] = acc.get(frame, 0.0) + value
+    frames = sorted(acc)
+    return [float(f) for f in frames], [base + acc[f] for f in frames]
+
+
+__all__ = [
+    "TAG",
+    "TimeMap",
+    "arc_keys",
+    "ensure_action",
+    "ensure_fcurve",
+    "find_fcurve",
+    "impulse_keys",
+    "iter_fcurves",
+    "write_keys",
+]

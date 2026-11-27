@@ -1,0 +1,820 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Builds (and clears) the marble-music scene.
+
+Everything generated is tagged with the ``mm_generated`` custom property and
+lives in a "Marble Music" collection, so regenerating replaces it without
+touching anything the user made.
+"""
+
+from __future__ import annotations
+
+import colorsys
+import heapq
+import math
+import os
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+import bmesh
+import bpy
+from mathutils import Matrix, Vector
+
+from . import layout as layout_mod
+from . import materials, physics, synth, vec
+from .animation import TAG, TimeMap, arc_keys, ensure_fcurve, impulse_keys, write_keys
+from .materials import GLOW_PROP
+
+ROOT_NAME = "Marble Music"
+AUDIO_STRIP = "MM Audio"
+SAMPLE_RATE = 48000
+
+
+@dataclass
+class BuildResult:
+    scene: object
+    notes: int
+    marbles: int
+    marble_objects: int
+    keys: int
+    frame_start: int
+    frame_end: int
+    audio_path: str | None
+    seconds: float
+    warnings: list = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# Settings -> planning parameters
+# --------------------------------------------------------------------------
+
+
+def layout_params(s) -> layout_mod.LayoutParams:
+    return layout_mod.LayoutParams(
+        kind=s.layout,
+        full_range=s.full_range,
+        key_width=s.key_width,
+        key_gap=s.key_gap,
+        key_length=s.key_length,
+    )
+
+
+def physics_params(s) -> physics.PhysicsParams:
+    return physics.PhysicsParams(
+        mode=s.mode,
+        gravity=s.gravity,
+        flight_time=s.flight_time,
+        drop_height=s.drop_height,
+        ball_radius=s.ball_radius,
+        restitution=s.restitution,
+        min_gap=s.min_gap,
+        max_gap=max(s.max_gap, s.min_gap + 0.05),
+    )
+
+
+def scene_fps(scene) -> float:
+    return scene.render.fps / scene.render.fps_base
+
+
+# --------------------------------------------------------------------------
+# Colours
+# --------------------------------------------------------------------------
+
+
+def _hsv_linear(h: float, s: float = 0.78, v: float = 1.0) -> tuple:
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, s, v)
+    return (r ** 2.2, g ** 2.2, b ** 2.2, 1.0)
+
+
+def key_colors(pitches, mode: str, single=(0.2, 0.6, 1.0), notes=()) -> dict:
+    """RGBA (linear) colour per pitch."""
+    pitches = sorted(pitches)
+    lo, hi = pitches[0], pitches[-1]
+    span = max(1, hi - lo)
+    track_of = {}
+    if mode == "TRACK":
+        counts = defaultdict(lambda: defaultdict(int))
+        for n in notes:
+            counts[n.pitch][n.track] += 1
+        track_order = sorted({n.track for n in notes})
+        rank = {t: i for i, t in enumerate(track_order)}
+        for pitch, per_track in counts.items():
+            track_of[pitch] = rank[max(per_track, key=per_track.get)]
+    colors = {}
+    for p in pitches:
+        if mode == "PITCH_CLASS":
+            colors[p] = _hsv_linear((p % 12) / 12.0)
+        elif mode == "TRACK":
+            colors[p] = _hsv_linear(0.58 + 0.618 * track_of.get(p, 0))
+        elif mode == "SINGLE":
+            colors[p] = (*single[:3], 1.0)
+        else:  # RAINBOW: low notes red, high notes violet
+            colors[p] = _hsv_linear(0.8 * (p - lo) / span)
+    return colors
+
+
+# --------------------------------------------------------------------------
+# Meshes and objects
+# --------------------------------------------------------------------------
+
+
+def _mesh_from_bmesh(name: str, bm) -> bpy.types.Mesh:
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh[TAG] = True
+    return mesh
+
+
+def bar_mesh(name: str, width: float, length: float, thickness: float, bevel: float = 0.012):
+    """Rounded box whose top face is at z = 0."""
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    for v in bm.verts:
+        v.co.x *= width
+        v.co.y *= length
+        v.co.z = v.co.z * thickness - thickness / 2.0
+    offset = min(bevel, width * 0.3, thickness * 0.4)
+    bmesh.ops.bevel(bm, geom=list(bm.edges), offset=offset, segments=2, profile=0.5, affect="EDGES", clamp_overlap=True)
+    return _mesh_from_bmesh(name, bm)
+
+
+def sphere_mesh(name: str, radius: float):
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=radius)
+    for face in bm.faces:
+        face.smooth = True
+    return _mesh_from_bmesh(name, bm)
+
+
+def cylinder_mesh(name: str, segments: int = 24):
+    """Radius 1, from z = 0 to z = 1."""
+    bm = bmesh.new()
+    bmesh.ops.create_cone(
+        bm, cap_ends=True, cap_tris=False, segments=segments, radius1=1.0, radius2=1.0, depth=1.0,
+        matrix=Matrix.Translation((0.0, 0.0, 0.5)),
+    )
+    for face in bm.faces:
+        face.smooth = abs(face.normal.z) < 0.5
+    return _mesh_from_bmesh(name, bm)
+
+
+def plane_mesh(name: str, size: float):
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=size / 2.0)
+    return _mesh_from_bmesh(name, bm)
+
+
+def new_object(name: str, data, collection, location=(0.0, 0.0, 0.0)):
+    obj = bpy.data.objects.new(name, data)
+    obj[TAG] = True
+    obj.location = location
+    collection.objects.link(obj)
+    return obj
+
+
+def cylinder_between(name, p1, p2, radius, mesh, material, collection):
+    a, b = Vector(p1), Vector(p2)
+    axis = b - a
+    obj = new_object(name, mesh, collection, a)
+    obj.rotation_mode = "QUATERNION"
+    obj.rotation_quaternion = Vector((0.0, 0.0, 1.0)).rotation_difference(axis.normalized())
+    obj.scale = (radius, radius, axis.length)
+    if material is not None:
+        obj.material_slots[0].link = "OBJECT"
+        obj.material_slots[0].material = material
+    return obj
+
+
+def _assign_material(mesh, material):
+    mesh.materials.clear()
+    mesh.materials.append(material)
+
+
+# --------------------------------------------------------------------------
+# Clearing
+# --------------------------------------------------------------------------
+
+
+def _strips(scene):
+    editor = scene.sequence_editor
+    if editor is None:
+        return None
+    strips = getattr(editor, "strips", None)  # Blender 4.4+ (an empty collection is falsy)
+    return strips if strips is not None else getattr(editor, "sequences", None)
+
+
+def _purge_tagged_orphans() -> None:
+    order = ("objects", "meshes", "cameras", "lights", "curves", "materials", "actions", "node_groups", "sounds", "worlds")
+    for _ in range(2):
+        for attr in order:
+            coll = getattr(bpy.data, attr, None)
+            if coll is None:
+                continue
+            dead = [id_ for id_ in coll if id_.get(TAG) and id_.users == 0]
+            if dead:
+                bpy.data.batch_remove(dead)
+
+
+def clear_generated(scene) -> int:
+    """Remove everything this add-on generated in *scene*. Returns objects removed."""
+    roots = [c for c in scene.collection.children if c.get(TAG)]
+    objects, collections = set(), set()
+    for root in roots:
+        objects.update(root.all_objects)
+        collections.add(root)
+        collections.update(root.children_recursive)
+    objects = {o for o in objects if o.get(TAG)}
+    count = len(objects)
+    if objects:
+        bpy.data.batch_remove(list(objects))
+    if collections:
+        bpy.data.batch_remove(list(collections))
+
+    strips = _strips(scene)
+    if strips is not None:
+        for strip in list(strips):
+            if strip.name.startswith(AUDIO_STRIP):
+                strips.remove(strip)
+
+    tree = getattr(scene, "compositing_node_group", None)
+    if tree is not None and tree.get(TAG):
+        scene.compositing_node_group = None
+    elif not hasattr(scene, "compositing_node_group") and getattr(scene, "node_tree", None) is not None:
+        _remove_legacy_bloom(scene.node_tree)
+    _purge_tagged_orphans()
+    return count
+
+
+# --------------------------------------------------------------------------
+# Instrument
+# --------------------------------------------------------------------------
+
+
+def build_keys(lay, colors, key_mat, collection) -> dict:
+    objects = {}
+    for pitch, key in sorted(lay.keys.items()):
+        name = f"MM Key {layout_mod.note_name(pitch)}"
+        mesh = bar_mesh(name, key.width, key.length, key.thickness)
+        _assign_material(mesh, key_mat)
+        obj = new_object(name, mesh, collection, key.center)
+        obj.rotation_euler = (0.0, 0.0, key.yaw)
+        obj.color = colors[pitch]
+        obj[GLOW_PROP] = 0.0
+        obj["mm_pitch"] = pitch
+        objects[pitch] = obj
+    return objects
+
+
+def build_resonators(lay, cyl_mesh, brass, collection) -> int:
+    pitches = lay.pitches
+    lo, hi = pitches[0], pitches[-1]
+    count = 0
+    for pitch, key in lay.keys.items():
+        f = (pitch - lo) / max(1, hi - lo)
+        top = key.center[2] - key.thickness - 0.04
+        length = min(0.2 + 0.9 * (1.0 - f) ** 1.3, top - (lay.floor_z + 0.25))
+        if length < 0.05:
+            continue
+        radius = min(key.width * 0.4, 0.085)
+        x, y = key.center[0], key.center[1]
+        cylinder_between(f"MM Resonator {layout_mod.note_name(pitch)}", (x, y, top - length), (x, y, top),
+                         radius, cyl_mesh, brass, collection)
+        count += 1
+    return count
+
+
+def build_frame(lay, cyl_mesh, frame_mat, collection) -> None:
+    """Rails, cross braces and legs for the PIANO and LINE layouts."""
+    rail = 0.025
+    rows = [[k for k in lay.keys.values() if not k.accidental], [k for k in lay.keys.values() if k.accidental]]
+    if lay.kind == "LINE":
+        rows = [list(lay.keys.values()), []]
+    ends = []
+    for row_index, row in enumerate(rows):
+        if not row:
+            continue
+        a = min(row, key=lambda k: k.center[0])
+        b = max(row, key=lambda k: k.center[0])
+        z = row[0].center[2] - row[0].thickness - rail
+        row_ends = []
+        for side in (-1.0, 1.0):
+            p1 = (a.center[0] - a.width / 2 - 0.1, a.center[1] + side * 0.28 * a.length, z)
+            p2 = (b.center[0] + b.width / 2 + 0.1, b.center[1] + side * 0.28 * b.length, z)
+            cylinder_between(f"MM Rail {row_index}{'F' if side < 0 else 'B'}", p1, p2, rail, cyl_mesh, frame_mat, collection)
+            row_ends.append((p1, p2))
+        ends.append(row_ends)
+    if not ends:
+        return
+    front, back = ends[0]
+    for corner in (front[0], front[1], back[0], back[1]):
+        cylinder_between("MM Leg", (corner[0], corner[1], lay.floor_z), corner, rail * 1.6, cyl_mesh, frame_mat, collection)
+    if len(ends) > 1:  # brace the raised accidental row onto the natural row
+        acc_front, acc_back = ends[1]
+        for i in (0, 1):
+            cylinder_between("MM Brace", back[i], acc_front[i], rail, cyl_mesh, frame_mat, collection)
+            cylinder_between("MM Brace", acc_front[i], acc_back[i], rail, cyl_mesh, frame_mat, collection)
+            cylinder_between("MM Leg", (acc_back[i][0], acc_back[i][1], lay.floor_z), acc_back[i],
+                             rail * 1.6, cyl_mesh, frame_mat, collection)
+
+
+# --------------------------------------------------------------------------
+# Launchers
+# --------------------------------------------------------------------------
+
+
+def build_launchers(lay, plan, prm, colors, cyl_mesh, launcher_mat, frame_mat, collection, spacing) -> dict:
+    objects = {}
+    if prm.mode == "PIPES":
+        radius = min(max(prm.ball_radius * 1.25, 0.05), spacing * 0.45)
+        for pitch in sorted({launcher[1] for _, launcher in plan.launches}):
+            key = lay.keys[pitch]
+            direction = vec.normalize(physics.pipe_velocity(key, prm))
+            top = key.launcher
+            bottom = vec.sub(top, vec.mul(direction, 0.9))
+            pipe = cylinder_between(f"MM Pipe {layout_mod.note_name(pitch)}", bottom, top, radius,
+                                    cyl_mesh, launcher_mat, collection)
+            pipe.color = colors[pitch]
+            pipe[GLOW_PROP] = 0.0
+            objects[("pipe", pitch)] = pipe
+            if bottom[2] > lay.floor_z + 0.05:
+                cylinder_between("MM Pipe Stand", (bottom[0], bottom[1], lay.floor_z), bottom, radius * 0.45,
+                                 cyl_mesh, frame_mat, collection)
+    elif prm.mode == "CANNON":
+        muzzle = lay.cannon
+        base_top = vec.sub(muzzle, (0.0, 0.0, 0.55))
+        cannon = cylinder_between("MM Cannon", base_top, muzzle, max(0.16, prm.ball_radius * 1.6),
+                                  cyl_mesh, launcher_mat, collection)
+        cannon.color = (0.9, 0.95, 1.0, 1.0)
+        cannon[GLOW_PROP] = 0.0
+        objects[("cannon", 0)] = cannon
+        cylinder_between("MM Cannon Base", (muzzle[0], muzzle[1], lay.floor_z), base_top, 0.32,
+                         cyl_mesh, frame_mat, collection)
+    return objects
+
+
+# --------------------------------------------------------------------------
+# Marbles
+# --------------------------------------------------------------------------
+
+
+def assign_pool(lives, tmap: TimeMap, gap_frames: float = 1.0):
+    """Give each life a marble object; lives that never overlap share one."""
+    heap, owners, count = [], [], 0
+    for life in lives:
+        start = tmap.frame(life.spawn)
+        if heap and heap[0][0] + gap_frames <= start:
+            _, index = heapq.heappop(heap)
+        else:
+            index, count = count, count + 1
+        owners.append(index)
+        heapq.heappush(heap, (tmap.frame(life.despawn), index))
+    return owners, count
+
+
+def _scale_keys(life, tmap: TimeMap):
+    start, end = tmap.frame(life.spawn), tmap.frame(life.despawn)
+    grow = max(0.05, life.fade_in * tmap.fps)
+    shrink = max(0.05, life.fade_out * tmap.fps)
+    room = 0.9 * (end - start)
+    if grow + shrink > room:
+        factor = room / (grow + shrink)
+        grow, shrink = grow * factor, shrink * factor
+    frames = [start, start + grow, end - shrink, end]
+    return frames, [0.0, 1.0, 1.0, 0.0], ["LINEAR", "CONSTANT", "LINEAR", "CONSTANT"]
+
+
+def build_marbles(plan, colors, sphere, collection, tmap: TimeMap, color_by_note: bool) -> int:
+    owners, count = assign_pool(plan.lives, tmap)
+    per_object = [defaultdict(list) for _ in range(count)]
+    for life, owner in zip(plan.lives, owners):
+        keys = per_object[owner]
+        for axis in range(3):
+            f, v, i, hl, hr = arc_keys(life.arcs, axis, tmap)
+            keys[("location", axis)].append((f, v, i, hl, hr))
+        f, v, i = _scale_keys(life, tmap)
+        keys["scale"].append((f, v, i))
+        if color_by_note:
+            frames = [tmap.frame(life.spawn)] + [tmap.frame(h.time) for h in life.hits[1:]]
+            cols = [colors[life.hits[0].pitch]] + [colors[h.pitch] for h in life.hits[1:]]
+            keys["color"].append((frames, cols))
+
+    for index, keys in enumerate(per_object):
+        obj = new_object(f"MM Marble {index + 1:03d}", sphere, collection)
+        obj["mm_index"] = index
+        obj.scale = (0.0, 0.0, 0.0)
+        for axis in range(3):
+            frames, values, interps, left, right = [], [], [], [], []
+            for f, v, i, hl, hr in keys[("location", axis)]:
+                frames += f
+                values += v
+                interps += i
+                left += hl
+                right += hr
+            write_keys(ensure_fcurve(obj, "location", axis, "Location"), frames, values, interps, left, right)
+        frames, values, interps = [], [], []
+        for f, v, i in keys["scale"]:
+            frames += f
+            values += v
+            interps += i
+        for axis in range(3):
+            write_keys(ensure_fcurve(obj, "scale", axis, "Scale"), frames, values, interps)
+        if color_by_note and keys["color"]:
+            frames = [f for fs, _ in keys["color"] for f in fs]
+            cols = [c for _, cs in keys["color"] for c in cs]
+            for channel in range(4):
+                write_keys(ensure_fcurve(obj, "color", channel, "Color"), frames, [c[channel] for c in cols], "CONSTANT")
+    return count
+
+
+# --------------------------------------------------------------------------
+# Key and launcher animation
+# --------------------------------------------------------------------------
+
+
+def animate_keys(key_objects: dict, plan, tmap: TimeMap, glow_decay: float, bounce: float) -> None:
+    tau = max(0.04, glow_decay)
+    events = defaultdict(list)
+    for hit in plan.hits:
+        events[hit.pitch].append((hit.time, 0.35 + 0.65 * hit.velocity / 127.0))
+
+    def glow(dt):
+        return math.exp(-dt / tau)
+
+    def wobble(dt):
+        return -bounce * math.exp(-dt / 0.09) * math.sin(2.0 * math.pi * 9.0 * dt)
+
+    for pitch, obj in key_objects.items():
+        hits = events.get(pitch)
+        if not hits:
+            continue
+        frames, values = impulse_keys(hits, tmap, glow, 4.6 * tau, "max")
+        write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
+        if bounce > 0.0:
+            frames, values = impulse_keys(hits, tmap, wobble, 0.45, "sum")
+            write_keys(ensure_fcurve(obj, "delta_location", 2, "Wobble"), frames, values, "LINEAR")
+
+
+def animate_launchers(launcher_objects: dict, plan, tmap: TimeMap) -> None:
+    events = defaultdict(list)
+    for t, launcher in plan.launches:
+        events[launcher].append((t, 1.0))
+    for launcher, obj in launcher_objects.items():
+        shots = events.get(launcher)
+        if not shots:
+            continue
+        frames, values = impulse_keys(shots, tmap, lambda dt: math.exp(-dt / 0.12), 0.6, "max")
+        write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
+        frames, values = impulse_keys(shots, tmap, lambda dt: 0.3 * math.exp(-dt / 0.07), 0.35, "max", base=1.0)
+        for axis in (0, 1):
+            write_keys(ensure_fcurve(obj, "delta_scale", axis, "Recoil"), frames, values, "LINEAR")
+
+
+# --------------------------------------------------------------------------
+# Stage, camera, audio and render settings
+# --------------------------------------------------------------------------
+
+
+def _aim(obj, target) -> None:
+    direction = Vector(target) - obj.location
+    obj.rotation_mode = "QUATERNION"
+    obj.rotation_quaternion = direction.to_track_quat("-Z", "Y")
+
+
+def _area_light(name, collection, location, target, energy, size, size_y, color=(1.0, 1.0, 1.0)):
+    light = bpy.data.lights.new(name, "AREA")
+    light[TAG] = True
+    light.shape = "RECTANGLE"
+    light.size, light.size_y = size, size_y
+    light.energy = energy
+    light.color = color
+    obj = new_object(name, light, collection, location)
+    _aim(obj, target)
+    return obj
+
+
+def build_stage(scene, lay, collection) -> None:
+    cx, cy, _ = lay.center
+    floor = new_object("MM Floor", plane_mesh("MM Floor", 400.0), collection, (cx, cy, lay.floor_z))
+    _assign_material(floor.data, materials.solid_material("MM Floor", (0.01, 0.01, 0.013), 0.0, 0.32))
+    materials.dark_world(scene)
+    width = max(4.0, lay.size[0])
+    depth = max(3.0, lay.size[1])
+    top = lay.bounds_max[2]
+    target = (cx, cy, top)
+    _area_light("MM Key Light", collection, (cx, cy + 0.5, top + 7.0), target,
+                90.0 * width, width * 1.2, depth * 0.8, (1.0, 0.95, 0.9))
+    _area_light("MM Rim Light", collection, (cx, cy + depth * 0.5 + 4.0, top + 3.0), target,
+                70.0 * width, width * 1.2, 2.0, (0.5, 0.65, 1.0))
+    _area_light("MM Fill Light", collection, (cx - width * 0.7, cy - depth, top + 1.5), target,
+                12.0 * width, 3.0, 3.0, (1.0, 0.72, 0.5))
+
+
+def flight_apex(plan, cap: float) -> float:
+    """Highest point any marble reaches (capped)."""
+    best = -math.inf
+    for life in plan.lives:
+        for arc in life.arcs:
+            z = max(arc.p0[2], arc.p1[2])
+            if arc.v0[2] > 0.0:
+                peak = arc.v0[2] / arc.g
+                if peak < arc.duration:
+                    z = max(z, arc.position(arc.t0 + peak)[2])
+            best = max(best, z)
+    return min(best, cap)
+
+
+def fit_camera(points, target, elevation: float, swing: float, lens: float, sensor: float,
+               aspect: float, margin: float = 0.9) -> float:
+    """Distance from *target* at which every point stays in frame for all orbit angles."""
+    tan_h = sensor / 2.0 / lens
+    tan_v = tan_h / aspect
+    up = Vector((0.0, 0.0, 1.0))
+    need = 1.0
+    for azimuth in {-swing, 0.0, swing}:
+        out = Vector((math.sin(azimuth) * math.cos(elevation), -math.cos(azimuth) * math.cos(elevation),
+                      math.sin(elevation)))
+        forward = -out
+        right = forward.cross(up).normalized()
+        cam_up = right.cross(forward)
+        for p in points:
+            v = Vector(p) - target
+            x, y, z = v.dot(right), v.dot(cam_up), v.dot(forward)
+            need = max(need, abs(x) / (tan_h * margin) - z, abs(y) / (tan_v * margin) - z)
+    return need
+
+
+def build_camera(scene, lay, plan, collection, frame_end: int, mode: str):
+    points = []
+    for key in lay.keys.values():
+        for corner in key.footprint():
+            points.append(corner)
+            points.append((corner[0], corner[1], corner[2] - key.thickness - 0.3))
+        points.append(key.launcher)
+    if any(life.launcher and life.launcher[0] == "cannon" for life in plan.lives):
+        points.append(lay.cannon)
+    top = max(k.center[2] for k in lay.keys.values())
+    apex = flight_apex(plan, top + 1.8)  # higher spawns may enter from above the frame
+    x0, x1 = lay.x_range
+    cy = lay.center[1]
+    points += [(x0, cy, apex), (x1, cy, apex), (0.5 * (x0 + x1), cy, apex)]
+    lo = [min(p[i] for p in points) for i in range(3)]
+    hi = [max(p[i] for p in points) for i in range(3)]
+    target = Vector([(a + b) / 2.0 for a, b in zip(lo, hi)])
+
+    data = bpy.data.cameras.new("MM Camera")
+    data[TAG] = True
+    data.lens = 35.0
+    data.clip_end = 1000.0
+    elevation = math.radians(22.0 if lay.kind in ("PIANO", "LINE") else 30.0)
+    swing = math.radians(12.0) if mode == "ORBIT" else 0.0
+    render = scene.render
+    aspect = (render.resolution_x * render.pixel_aspect_x) / max(1.0, render.resolution_y * render.pixel_aspect_y)
+    distance = fit_camera(points, target, elevation, swing, data.lens, data.sensor_width, max(1.0, aspect))
+    offset = Vector((0.0, -math.cos(elevation), math.sin(elevation))) * distance
+
+    pivot = new_object("MM Camera Pivot", None, collection, target)
+    pivot.empty_display_type = "SPHERE"
+    pivot.empty_display_size = 0.2
+    camera = new_object("MM Camera", data, collection, offset)
+    camera.parent = pivot
+    track = camera.constraints.new("TRACK_TO")
+    track.target = pivot
+    track.track_axis = "TRACK_NEGATIVE_Z"
+    track.up_axis = "UP_Y"
+    if mode == "ORBIT":
+        fc = ensure_fcurve(pivot, "rotation_euler", 2, "Orbit")
+        write_keys(fc, [1.0, float(frame_end)], [-swing, swing], "LINEAR")
+    scene.camera = camera
+    return camera
+
+
+def audio_output_path(settings, stem: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in stem) or "marble_music"
+    if bpy.data.is_saved:
+        folder = bpy.path.abspath("//")
+    else:
+        folder = bpy.app.tempdir or os.path.expanduser("~")
+    return os.path.join(folder, f"{safe}_marbles.wav")
+
+
+def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
+    editor = scene.sequence_editor or scene.sequence_editor_create()
+    strips = _strips(scene)
+    used = {s.channel for s in strips}
+    channel = 1
+    while channel in used:
+        channel += 1
+    strip = strips.new_sound(AUDIO_STRIP, path, channel, int(frame_start))
+    if strip.sound is not None:
+        strip.sound[TAG] = True
+        if pack:
+            strip.sound.pack()
+    return strip
+
+
+def setup_audio(scene, s, notes, lay, tmap: TimeMap, stem: str, warnings: list, progress=None):
+    if s.audio_mode == "NONE":
+        return None
+    if s.audio_mode == "FILE":
+        path = bpy.path.abspath(s.audio_file)
+        if not s.audio_file or not os.path.isfile(path):
+            warnings.append("Audio file not found; no sound added")
+            return None
+        start = tmap.frame0 + round(s.audio_offset * tmap.fps)
+        add_audio_strip(scene, path, start, pack=False)
+        return path
+    x_min, x_max = lay.x_range
+    pans = [synth.pan_for_x(lay.keys[n.pitch].center[0], x_min, x_max) for n in notes]
+    samples = synth.render(notes, pans=pans, sample_rate=SAMPLE_RATE, timbre=s.timbre, reverb=s.reverb,
+                           volume=s.volume, progress=progress)
+    path = audio_output_path(s, stem)
+    synth.write_wav(path, samples, SAMPLE_RATE)
+    add_audio_strip(scene, path, tmap.frame0, pack=s.pack_audio)
+    if not s.pack_audio and not bpy.data.is_saved:
+        warnings.append("Audio written to a temporary folder; save the .blend or enable Pack Audio to keep it")
+    return path
+
+
+def _set_glare(node) -> None:
+    """Configure a Glare node as bloom, for socket-based (4.4+) and property-based builds."""
+    by_id = {s.identifier: s for s in node.inputs}
+    if "Type" in by_id:
+        by_id["Type"].default_value = "Bloom"
+        for ident, value in (("Highlights Threshold", 1.0), ("Strength", 0.7), ("Quality", "Medium")):
+            if ident in by_id:
+                by_id[ident].default_value = value
+        return
+    node.glare_type = "BLOOM" if "BLOOM" in {e.identifier for e in node.bl_rna.properties["glare_type"].enum_items} else "FOG_GLOW"
+    node.quality = "MEDIUM"
+    node.threshold = 1.0
+
+
+def _remove_legacy_bloom(tree) -> None:
+    for node in [n for n in tree.nodes if n.name.startswith("MM ")]:
+        inputs = [link.from_socket for link in node.inputs[0].links] if node.inputs else []
+        outputs = [link.to_socket for link in node.outputs[0].links] if node.outputs else []
+        tree.nodes.remove(node)
+        for a in inputs:
+            for b in outputs:
+                tree.links.new(a, b)
+
+
+def setup_bloom(scene, warnings: list) -> None:
+    try:
+        if hasattr(scene, "compositing_node_group"):  # Blender 5.x
+            tree = bpy.data.node_groups.new("MM Compositor", "CompositorNodeTree")
+            tree[TAG] = True
+            tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+            layers = tree.nodes.new("CompositorNodeRLayers")
+            layers.scene = scene  # otherwise it shows whichever scene the context points at
+            layers.location = (-300, 0)
+            glare = tree.nodes.new("CompositorNodeGlare")
+            glare.name = "MM Bloom"
+            _set_glare(glare)
+            out = tree.nodes.new("NodeGroupOutput")
+            out.location = (300, 0)
+            tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
+            tree.links.new(glare.outputs["Image"], out.inputs[0])
+            scene.compositing_node_group = tree
+        else:  # Blender 4.x
+            scene.use_nodes = True
+            tree = scene.node_tree
+            _remove_legacy_bloom(tree)
+            layers = next((n for n in tree.nodes if n.bl_idname == "CompositorNodeRLayers"), None)
+            comp = next((n for n in tree.nodes if n.bl_idname == "CompositorNodeComposite"), None)
+            if layers is None:
+                layers = tree.nodes.new("CompositorNodeRLayers")
+                layers.scene = scene
+            if comp is None:
+                comp = tree.nodes.new("CompositorNodeComposite")
+            glare = tree.nodes.new("CompositorNodeGlare")
+            glare.name = "MM Bloom"
+            _set_glare(glare)
+            tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
+            tree.links.new(glare.outputs["Image"], comp.inputs["Image"])
+        if hasattr(scene.render, "use_compositing"):
+            scene.render.use_compositing = True
+    except Exception as exc:  # compositor APIs differ a lot between versions
+        warnings.append(f"Bloom not added ({exc})")
+
+
+def configure_scene(scene, s, frame_end: int, warnings: list) -> None:
+    scene.frame_start = 1
+    scene.frame_end = max(2, frame_end)
+    scene.frame_current = 1
+    for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+        try:
+            scene.render.engine = engine
+            break
+        except TypeError:
+            continue
+    eevee = scene.eevee
+    if hasattr(eevee, "use_raytracing"):
+        eevee.use_raytracing = True
+    if hasattr(eevee, "taa_render_samples"):
+        eevee.taa_render_samples = 64
+    if hasattr(eevee, "use_bloom"):  # Blender < 4.2
+        eevee.use_bloom = s.bloom
+    scene.render.use_motion_blur = True
+    try:
+        scene.view_settings.view_transform = "AgX"
+    except TypeError:
+        pass
+    try:
+        scene.sync_mode = "AUDIO_SYNC"
+        scene.use_audio_scrub = True
+    except (AttributeError, TypeError):
+        pass
+    if s.bloom and not hasattr(eevee, "use_bloom"):
+        setup_bloom(scene, warnings)
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+
+def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> BuildResult:
+    """Build the whole marble-music scene for *notes* into *scene*."""
+    began = time.time()
+    notes = sorted(notes, key=lambda n: (n.start, n.pitch))
+    if not notes:
+        raise ValueError("No notes to animate (check the selected tracks and time range)")
+    warnings = []
+
+    def step(fraction):
+        if progress:
+            progress(fraction)
+
+    lay = layout_mod.build_layout({n.pitch for n in notes}, layout_params(s))
+    prm = physics_params(s)
+    plan = physics.plan_marbles(notes, lay, prm)
+    step(0.1)
+
+    if s.fps != "KEEP":
+        scene.render.fps = int(s.fps)
+        scene.render.fps_base = 1.0
+    fps = scene_fps(scene)
+    lead = max(0.5, -plan.start + 0.5)
+    tmap = TimeMap(1 + math.ceil(lead * fps), fps)
+    frame_end = math.ceil(tmap.frame(plan.end + 1.0))
+
+    clear_generated(scene)
+    root = bpy.data.collections.new(ROOT_NAME)
+    root[TAG] = True
+    scene.collection.children.link(root)
+    colls = {}
+    for name in ("Instrument", "Launchers", "Marbles", "Stage"):
+        coll = bpy.data.collections.new(f"MM {name}")
+        coll[TAG] = True
+        root.children.link(coll)
+        colls[name] = coll
+
+    colors = key_colors(lay.keys, s.color_mode, tuple(s.key_color), notes)
+    key_mat = materials.key_material(s.glow_strength, base_glow=0.04)
+    cyl = cylinder_mesh("MM Cylinder")
+    frame_mat = materials.solid_material("MM Frame", (0.03, 0.03, 0.035), 0.6, 0.35)
+    brass = materials.solid_material("MM Brass", (0.85, 0.6, 0.3), 0.75, 0.3)
+    cyl.materials.append(frame_mat)  # default for cylinders; objects override per slot
+
+    key_objects = build_keys(lay, colors, key_mat, colls["Instrument"])
+    if s.resonators:
+        build_resonators(lay, cyl, brass, colls["Instrument"])
+    if s.show_frame and lay.kind in ("PIANO", "LINE"):
+        build_frame(lay, cyl, frame_mat, colls["Instrument"])
+    launcher_mat = materials.launcher_material()
+    launchers = build_launchers(lay, plan, prm, colors, cyl, launcher_mat, frame_mat, colls["Launchers"],
+                                s.key_width + s.key_gap)
+    step(0.2)
+
+    sphere = sphere_mesh("MM Marble", prm.ball_radius)
+    _assign_material(sphere, materials.marble_material(s.ball_style))
+    marble_objects = build_marbles(plan, colors, sphere, colls["Marbles"], tmap, s.ball_style == "NOTE")
+    animate_keys(key_objects, plan, tmap, s.glow_decay, s.key_bounce)
+    animate_launchers(launchers, plan, tmap)
+    step(0.45)
+
+    if s.stage:
+        build_stage(scene, lay, colls["Stage"])
+    if s.camera_mode != "NONE":
+        build_camera(scene, lay, plan, colls["Stage"], frame_end, s.camera_mode)
+    audio_path = setup_audio(scene, s, notes, lay, tmap, stem, warnings,
+                             progress=lambda f: step(0.5 + 0.45 * f))
+    configure_scene(scene, s, frame_end, warnings)
+    step(1.0)
+    return BuildResult(
+        scene=scene,
+        notes=len(notes),
+        marbles=len(plan.lives),
+        marble_objects=marble_objects,
+        keys=len(key_objects),
+        frame_start=scene.frame_start,
+        frame_end=scene.frame_end,
+        audio_path=audio_path,
+        seconds=time.time() - began,
+        warnings=warnings,
+    )
+
+
+__all__ = ["AUDIO_STRIP", "BuildResult", "ROOT_NAME", "clear_generated", "generate", "key_colors"]
