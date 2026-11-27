@@ -107,17 +107,20 @@ def _reverb_ir(sr: int, seconds: float = 2.0, decay: float = 0.42, seed: int = 7
     return ir
 
 
-def _fft_convolve(x: np.ndarray, h: np.ndarray, block: int = 1 << 16) -> np.ndarray:
-    """Linear convolution by overlap-add, in blocks to keep memory small."""
+def _fft_convolve_add(x: np.ndarray, h: np.ndarray, out: np.ndarray, gain: float, block: int = 1 << 16) -> None:
+    """out[:len(x) + len(h) - 1] += gain * (x convolved with h), by overlap-add in blocks."""
     m = len(h)
     nfft = 1 << int(math.ceil(math.log2(block + m - 1)))
     spectrum = np.fft.rfft(h, nfft)
-    y = np.zeros(len(x) + m - 1)
     for start in range(0, len(x), block):
         seg = x[start:start + block]
-        out = np.fft.irfft(np.fft.rfft(seg, nfft) * spectrum, nfft)[: len(seg) + m - 1]
-        y[start:start + len(out)] += out
-    return y
+        y = np.fft.irfft(np.fft.rfft(seg, nfft) * spectrum, nfft)[: len(seg) + m - 1]
+        out[start:start + len(y)] += (gain * y).astype(np.float32)
+
+
+def _chunks(n: int, size: int = 1 << 20):
+    for start in range(0, n, size):
+        yield start, min(n, start + size)
 
 
 def render(
@@ -146,7 +149,9 @@ def render(
     voices = {pitch: _voice(pitch, tb, sr) for pitch in sorted({n.pitch for n in notes})}
     starts = [max(0, int(round(n.start * sr))) for n in notes]
     length = max(s + len(voices[n.pitch][0]) for s, n in zip(starts, notes)) + int(sr * tail)
-    dry = np.zeros((length, 2), dtype=np.float32)
+    ir = _reverb_ir(sr) if reverb > 0.0 else None
+    # One float32 buffer holds the dry mix plus room for the reverb tail.
+    out = np.zeros((length + (len(ir) - 1 if ir is not None else 0), 2), dtype=np.float32)
 
     step = max(1, len(notes) // 50)
     for i, (note, start, pan) in enumerate(zip(notes, starts, pans)):
@@ -155,41 +160,47 @@ def render(
         signal = (0.2 * vel ** 1.4) * (fund + (0.35 + 0.65 * vel) * over)
         angle = (max(-1.0, min(1.0, pan)) + 1.0) * math.pi / 4.0
         end = start + len(signal)
-        dry[start:end, 0] += math.cos(angle) * signal
-        dry[start:end, 1] += math.sin(angle) * signal
+        out[start:end, 0] += math.cos(angle) * signal
+        out[start:end, 1] += math.sin(angle) * signal
         if progress and i % step == 0:
             progress(0.7 * i / len(notes))
 
-    out = dry.astype(np.float64)
-    if reverb > 0.0:
-        ir = _reverb_ir(sr)
-        mono = 0.5 * (out[:, 0] + out[:, 1])
-        wet = np.stack([_fft_convolve(mono, ir[:, c]) for c in range(2)], axis=1)
-        out = np.concatenate([out, np.zeros((len(wet) - len(out), 2))])
-        out += (0.6 * reverb) * wet
-        # Trim the silent end of the reverb tail.
-        loud = np.nonzero(np.max(np.abs(out), axis=1) > 1e-4 * max(1e-12, np.max(np.abs(out))))[0]
-        if len(loud):
-            out = out[: min(len(out), loud[-1] + int(0.1 * sr))]
+    if ir is not None:
+        mono = 0.5 * (out[:length, 0] + out[:length, 1])
+        for channel in range(2):
+            _fft_convolve_add(mono, ir[:, channel], out[:, channel], 0.6 * reverb)
+        del mono
     if progress:
-        progress(0.95)
-    peak = float(np.max(np.abs(out)))
+        progress(0.9)
+    peak = max(float(np.max(np.abs(out[a:b]))) for a, b in _chunks(len(out)))
     if peak > 0.0:
         out *= (0.89 * max(0.0, min(1.0, volume))) / peak
-    return out.astype(np.float32)
+        # Trim the silent end of the reverb tail.
+        if ir is not None:
+            last = length
+            for a, b in reversed(list(_chunks(len(out)))):
+                loud = np.nonzero(np.max(np.abs(out[a:b]), axis=1) > 1e-4)[0]
+                if len(loud):
+                    last = max(length, a + int(loud[-1]))
+                    break
+            out = out[: min(len(out), last + int(0.1 * sr))]
+    if progress:
+        progress(0.95)
+    return out
 
 
 def write_wav(path: str, samples: np.ndarray, sample_rate: int = 48000) -> None:
-    """Write float samples (frames, channels) as 16-bit PCM WAV."""
-    data = np.asarray(samples, dtype=np.float64)
+    """Write float samples (frames, channels) as 16-bit PCM WAV, chunk by chunk."""
+    data = np.asarray(samples)
     if data.ndim == 1:
         data = data[:, None]
-    pcm = np.round(np.clip(data, -1.0, 1.0) * 32767.0).astype("<i2")
     with wave.open(path, "wb") as fh:
         fh.setnchannels(data.shape[1])
         fh.setsampwidth(2)
         fh.setframerate(int(sample_rate))
-        fh.writeframes(pcm.tobytes())
+        for a, b in _chunks(len(data)):
+            pcm = np.round(np.clip(data[a:b], -1.0, 1.0) * 32767.0).astype("<i2")
+            fh.writeframes(pcm.tobytes())
 
 
 __all__ = ["TIMBRES", "Timbre", "pan_for_x", "pitch_to_hz", "render", "write_wav"]

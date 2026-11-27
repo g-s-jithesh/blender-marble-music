@@ -217,19 +217,38 @@ def _purge_tagged_orphans() -> None:
 
 
 def clear_generated(scene) -> int:
-    """Remove everything this add-on generated in *scene*. Returns objects removed."""
-    roots = [c for c in scene.collection.children if c.get(TAG)]
-    objects, collections = set(), set()
-    for root in roots:
-        objects.update(root.all_objects)
-        collections.add(root)
-        collections.update(root.children_recursive)
-    objects = {o for o in objects if o.get(TAG)}
+    """Remove everything this add-on generated in *scene*. Returns objects removed.
+
+    Only tagged data is removed. Anything of the user's that was put inside
+    the generated collections is moved to the scene's main collection, and a
+    world that generation replaced is put back.
+    """
+    tagged, stack = set(), [c for c in scene.collection.children if c.get(TAG)]
+    while stack:
+        coll = stack.pop()
+        tagged.add(coll)
+        stack.extend(child for child in coll.children if child.get(TAG))
+    objects, rescue_objects, rescue_children = set(), set(), []
+    for coll in tagged:
+        for child in coll.children:
+            if not child.get(TAG):
+                rescue_children.append(child)
+        for obj in coll.objects:
+            if obj.get(TAG):
+                objects.add(obj)
+            elif all(c in tagged for c in obj.users_collection):
+                rescue_objects.add(obj)
+    for child in rescue_children:
+        if scene.collection.children.get(child.name) is None:
+            scene.collection.children.link(child)
+    for obj in rescue_objects:
+        if scene.collection.objects.get(obj.name) is None:
+            scene.collection.objects.link(obj)
     count = len(objects)
     if objects:
         bpy.data.batch_remove(list(objects))
-    if collections:
-        bpy.data.batch_remove(list(collections))
+    if tagged:
+        bpy.data.batch_remove(list(tagged))
 
     strips = _strips(scene)
     if strips is not None:
@@ -242,6 +261,11 @@ def clear_generated(scene) -> int:
         scene.compositing_node_group = None
     elif not hasattr(scene, "compositing_node_group") and getattr(scene, "node_tree", None) is not None:
         _remove_legacy_bloom(scene.node_tree)
+    previous = scene.get(materials.PREV_WORLD)
+    if previous is not None:
+        if scene.world is None or scene.world.get(TAG):
+            scene.world = previous
+        del scene[materials.PREV_WORLD]
     _purge_tagged_orphans()
     return count
 
@@ -327,9 +351,13 @@ def build_launchers(lay, plan, prm, colors, cyl_mesh, launcher_mat, frame_mat, c
     objects = {}
     if prm.mode == "PIPES":
         radius = min(max(prm.ball_radius * 1.25, 0.05), spacing * 0.45)
-        for pitch in sorted({launcher[1] for _, launcher in plan.launches}):
+        launch_velocity = {}
+        for life in plan.lives:
+            if life.launcher and life.launcher[0] == "pipe":
+                launch_velocity.setdefault(life.launcher[1], life.arcs[0].v0)
+        for pitch in sorted(launch_velocity):
             key = lay.keys[pitch]
-            direction = vec.normalize(physics.pipe_velocity(key, prm))
+            direction = vec.normalize(launch_velocity[pitch])
             top = key.launcher
             bottom = vec.sub(top, vec.mul(direction, 0.9))
             pipe = cylinder_between(f"MM Pipe {layout_mod.note_name(pitch)}", bottom, top, radius,
@@ -373,13 +401,12 @@ def assign_pool(lives, tmap: TimeMap, gap_frames: float = 1.0):
 
 
 def _scale_keys(life, tmap: TimeMap):
+    """Grow from 0 at spawn, full size through every strike, shrink to 0 at despawn."""
     start, end = tmap.frame(life.spawn), tmap.frame(life.despawn)
-    grow = max(0.05, life.fade_in * tmap.fps)
-    shrink = max(0.05, life.fade_out * tmap.fps)
-    room = 0.9 * (end - start)
-    if grow + shrink > room:
-        factor = room / (grow + shrink)
-        grow, shrink = grow * factor, shrink * factor
+    first_hit, last_hit = tmap.frame(life.hits[0].time), tmap.frame(life.hits[-1].time)
+    grow = min(max(0.05, life.fade_in * tmap.fps), 0.8 * (first_hit - start))
+    shrink = min(max(0.05, life.fade_out * tmap.fps), 0.8 * (end - last_hit))
+    grow, shrink = max(grow, 1e-3), max(shrink, 1e-3)
     frames = [start, start + grow, end - shrink, end]
     return frames, [0.0, 1.0, 1.0, 0.0], ["LINEAR", "CONSTANT", "LINEAR", "CONSTANT"]
 
@@ -528,8 +555,12 @@ def flight_apex(plan, cap: float) -> float:
 def fit_camera(points, target, elevation: float, swing: float, lens: float, sensor: float,
                aspect: float, margin: float = 0.9) -> float:
     """Distance from *target* at which every point stays in frame for all orbit angles."""
-    tan_h = sensor / 2.0 / lens
-    tan_v = tan_h / aspect
+    if aspect >= 1.0:  # sensor_fit AUTO: the sensor spans the longer side of the frame
+        tan_h = sensor / 2.0 / lens
+        tan_v = tan_h / aspect
+    else:
+        tan_v = sensor / 2.0 / lens
+        tan_h = tan_v * aspect
     up = Vector((0.0, 0.0, 1.0))
     need = 1.0
     for azimuth in {-swing, 0.0, swing}:
@@ -571,7 +602,8 @@ def build_camera(scene, lay, plan, collection, frame_end: int, mode: str):
     swing = math.radians(12.0) if mode == "ORBIT" else 0.0
     render = scene.render
     aspect = (render.resolution_x * render.pixel_aspect_x) / max(1.0, render.resolution_y * render.pixel_aspect_y)
-    distance = fit_camera(points, target, elevation, swing, data.lens, data.sensor_width, max(1.0, aspect))
+    data.sensor_fit = "AUTO"
+    distance = fit_camera(points, target, elevation, swing, data.lens, data.sensor_width, aspect)
     offset = Vector((0.0, -math.cos(elevation), math.sin(elevation))) * distance
 
     pivot = new_object("MM Camera Pivot", None, collection, target)
@@ -600,7 +632,8 @@ def audio_output_path(settings, stem: str) -> str:
 
 
 def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
-    editor = scene.sequence_editor or scene.sequence_editor_create()
+    if scene.sequence_editor is None:
+        scene.sequence_editor_create()
     strips = _strips(scene)
     used = {s.channel for s in strips}
     channel = 1
@@ -614,7 +647,19 @@ def add_audio_strip(scene, path: str, frame_start: int, pack: bool):
     return strip
 
 
-def setup_audio(scene, s, notes, lay, tmap: TimeMap, stem: str, warnings: list, progress=None):
+def synthesize_audio(s, notes, lay, stem: str, progress=None) -> str:
+    """Render the mallet track to a WAV file and return its path."""
+    x_min, x_max = lay.x_range
+    pans = [synth.pan_for_x(lay.keys[n.pitch].center[0], x_min, x_max) for n in notes]
+    samples = synth.render(notes, pans=pans, sample_rate=SAMPLE_RATE, timbre=s.timbre, reverb=s.reverb,
+                           volume=s.volume, progress=progress)
+    path = audio_output_path(s, stem)
+    synth.write_wav(path, samples, SAMPLE_RATE)
+    return path
+
+
+def setup_audio(scene, s, tmap: TimeMap, wav_path, warnings: list):
+    """Add the sound strip so that song time 0 plays at frame0."""
     if s.audio_mode == "NONE":
         return None
     if s.audio_mode == "FILE":
@@ -622,33 +667,42 @@ def setup_audio(scene, s, notes, lay, tmap: TimeMap, stem: str, warnings: list, 
         if not s.audio_file or not os.path.isfile(path):
             warnings.append("Audio file not found; no sound added")
             return None
-        start = tmap.frame0 + round(s.audio_offset * tmap.fps)
-        add_audio_strip(scene, path, start, pack=False)
+        # The recording starts at song time 0, so with a later Start it begins before frame0.
+        start = tmap.frame0 + round((s.audio_offset - s.time_start) * tmap.fps)
+        if abs(s.speed - 1.0) > 1e-6:
+            warnings.append("Audio File plays at its own tempo: with Speed other than 1 it drifts out of sync")
+        try:
+            strip = add_audio_strip(scene, path, start, pack=False)
+        except RuntimeError as exc:
+            warnings.append(f"Could not load the audio file ({exc})")
+            return None
+        length = strip.duration if "duration" in strip.bl_rna.properties else strip.frame_final_duration
+        if strip.sound is None or length <= 1:
+            warnings.append("The audio file has no readable sound")
         return path
-    x_min, x_max = lay.x_range
-    pans = [synth.pan_for_x(lay.keys[n.pitch].center[0], x_min, x_max) for n in notes]
-    samples = synth.render(notes, pans=pans, sample_rate=SAMPLE_RATE, timbre=s.timbre, reverb=s.reverb,
-                           volume=s.volume, progress=progress)
-    path = audio_output_path(s, stem)
-    synth.write_wav(path, samples, SAMPLE_RATE)
-    add_audio_strip(scene, path, tmap.frame0, pack=s.pack_audio)
+    add_audio_strip(scene, wav_path, tmap.frame0, pack=s.pack_audio)
     if not s.pack_audio and not bpy.data.is_saved:
         warnings.append("Audio written to a temporary folder; save the .blend or enable Pack Audio to keep it")
-    return path
+    return wav_path
 
 
 def _set_glare(node) -> None:
-    """Configure a Glare node as bloom, for socket-based (4.4+) and property-based builds."""
-    by_id = {s.identifier: s for s in node.inputs}
-    if "Type" in by_id:
+    """Configure a Glare node as bloom across 4.2 (properties), 4.4/4.5 (mixed) and 5.x (sockets)."""
+    by_id = {sock.identifier: sock for sock in node.inputs}
+    if "Type" in by_id:  # 5.x: everything is a socket
         by_id["Type"].default_value = "Bloom"
-        for ident, value in (("Highlights Threshold", 1.0), ("Strength", 0.7), ("Quality", "Medium")):
-            if ident in by_id:
-                by_id[ident].default_value = value
-        return
-    node.glare_type = "BLOOM" if "BLOOM" in {e.identifier for e in node.bl_rna.properties["glare_type"].enum_items} else "FOG_GLOW"
-    node.quality = "MEDIUM"
-    node.threshold = 1.0
+        if "Quality" in by_id:
+            by_id["Quality"].default_value = "Medium"
+    else:
+        items = {e.identifier for e in node.bl_rna.properties["glare_type"].enum_items}
+        node.glare_type = "BLOOM" if "BLOOM" in items else "FOG_GLOW"
+        node.quality = "MEDIUM"
+    if "Highlights Threshold" in by_id:
+        by_id["Highlights Threshold"].default_value = 1.0
+    elif "threshold" in node.bl_rna.properties:
+        node.threshold = 1.0
+    if "Strength" in by_id:
+        by_id["Strength"].default_value = 0.7
 
 
 def _remove_legacy_bloom(tree) -> None:
@@ -664,6 +718,10 @@ def _remove_legacy_bloom(tree) -> None:
 def setup_bloom(scene, warnings: list) -> None:
     try:
         if hasattr(scene, "compositing_node_group"):  # Blender 5.x
+            existing = scene.compositing_node_group
+            if existing is not None and not existing.get(TAG):
+                warnings.append(f"Bloom skipped: the scene already uses the compositor \"{existing.name}\"")
+                return
             tree = bpy.data.node_groups.new("MM Compositor", "CompositorNodeTree")
             tree[TAG] = True
             tree.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
@@ -678,21 +736,25 @@ def setup_bloom(scene, warnings: list) -> None:
             tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
             tree.links.new(glare.outputs["Image"], out.inputs[0])
             scene.compositing_node_group = tree
-        else:  # Blender 4.x
+        else:  # Blender 4.x: insert the glare in front of the Composite output
             scene.use_nodes = True
             tree = scene.node_tree
             _remove_legacy_bloom(tree)
-            layers = next((n for n in tree.nodes if n.bl_idname == "CompositorNodeRLayers"), None)
             comp = next((n for n in tree.nodes if n.bl_idname == "CompositorNodeComposite"), None)
-            if layers is None:
-                layers = tree.nodes.new("CompositorNodeRLayers")
-                layers.scene = scene
             if comp is None:
                 comp = tree.nodes.new("CompositorNodeComposite")
+            feed = comp.inputs["Image"].links[0].from_socket if comp.inputs["Image"].links else None
+            if feed is None:
+                layers = next((n for n in tree.nodes if n.bl_idname == "CompositorNodeRLayers"), None)
+                if layers is None:
+                    layers = tree.nodes.new("CompositorNodeRLayers")
+                    layers.scene = scene
+                feed = layers.outputs["Image"]
             glare = tree.nodes.new("CompositorNodeGlare")
             glare.name = "MM Bloom"
+            glare.location = (comp.location.x - 220, comp.location.y)
             _set_glare(glare)
-            tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
+            tree.links.new(feed, glare.inputs["Image"])
             tree.links.new(glare.outputs["Image"], comp.inputs["Image"])
         if hasattr(scene.render, "use_compositing"):
             scene.render.use_compositing = True
@@ -715,8 +777,6 @@ def configure_scene(scene, s, frame_end: int, warnings: list) -> None:
         eevee.use_raytracing = True
     if hasattr(eevee, "taa_render_samples"):
         eevee.taa_render_samples = 64
-    if hasattr(eevee, "use_bloom"):  # Blender < 4.2
-        eevee.use_bloom = s.bloom
     scene.render.use_motion_blur = True
     try:
         scene.view_settings.view_transform = "AgX"
@@ -727,13 +787,57 @@ def configure_scene(scene, s, frame_end: int, warnings: list) -> None:
         scene.use_audio_scrub = True
     except (AttributeError, TypeError):
         pass
-    if s.bloom and not hasattr(eevee, "use_bloom"):
+    if s.bloom:  # 4.2's leftover eevee.use_bloom does nothing in EEVEE Next: always use the compositor
         setup_bloom(scene, warnings)
 
 
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
+
+
+def _build(scene, s, notes, lay, prm, plan, tmap, frame_end, wav_path, warnings, step):
+    root = bpy.data.collections.new(ROOT_NAME)
+    root[TAG] = True
+    scene.collection.children.link(root)
+    colls = {}
+    for name in ("Instrument", "Launchers", "Marbles", "Stage"):
+        coll = bpy.data.collections.new(f"MM {name}")
+        coll[TAG] = True
+        root.children.link(coll)
+        colls[name] = coll
+
+    colors = key_colors(lay.keys, s.color_mode, tuple(s.key_color), notes)
+    key_mat = materials.key_material(s.glow_strength, base_glow=0.04)
+    cyl = cylinder_mesh("MM Cylinder")
+    frame_mat = materials.solid_material("MM Frame", (0.03, 0.03, 0.035), 0.6, 0.35)
+    brass = materials.solid_material("MM Brass", (0.85, 0.6, 0.3), 0.75, 0.3)
+    cyl.materials.append(frame_mat)  # default for cylinders; objects override per slot
+
+    key_objects = build_keys(lay, colors, key_mat, colls["Instrument"])
+    if s.resonators:
+        build_resonators(lay, cyl, brass, colls["Instrument"])
+    if s.show_frame and lay.kind in ("PIANO", "LINE"):
+        build_frame(lay, cyl, frame_mat, colls["Instrument"])
+    launcher_mat = materials.launcher_material()
+    launchers = build_launchers(lay, plan, prm, colors, cyl, launcher_mat, frame_mat, colls["Launchers"],
+                                s.key_width + s.key_gap)
+    step(0.6)
+
+    sphere = sphere_mesh("MM Marble", prm.ball_radius)
+    _assign_material(sphere, materials.marble_material(s.ball_style))
+    marble_objects = build_marbles(plan, colors, sphere, colls["Marbles"], tmap, s.ball_style == "NOTE")
+    animate_keys(key_objects, plan, tmap, s.glow_decay, s.key_bounce)
+    animate_launchers(launchers, plan, tmap)
+    step(0.85)
+
+    if s.stage:
+        build_stage(scene, lay, colls["Stage"])
+    if s.camera_mode != "NONE":
+        build_camera(scene, lay, plan, colls["Stage"], frame_end, s.camera_mode)
+    audio_path = setup_audio(scene, s, tmap, wav_path, warnings)
+    configure_scene(scene, s, frame_end, warnings)
+    return key_objects, marble_objects, audio_path
 
 
 def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> BuildResult:
@@ -760,49 +864,21 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
     lead = max(0.5, -plan.start + 0.5)
     tmap = TimeMap(1 + math.ceil(lead * fps), fps)
     frame_end = math.ceil(tmap.frame(plan.end + 1.0))
+    warnings.extend(plan.warnings)
+
+    # Render the audio first: if it fails, nothing in the scene has changed yet.
+    wav_path = None
+    if s.audio_mode == "SYNTH":
+        wav_path = synthesize_audio(s, notes, lay, stem, progress=lambda f: step(0.1 + 0.4 * f))
+    step(0.5)
 
     clear_generated(scene)
-    root = bpy.data.collections.new(ROOT_NAME)
-    root[TAG] = True
-    scene.collection.children.link(root)
-    colls = {}
-    for name in ("Instrument", "Launchers", "Marbles", "Stage"):
-        coll = bpy.data.collections.new(f"MM {name}")
-        coll[TAG] = True
-        root.children.link(coll)
-        colls[name] = coll
-
-    colors = key_colors(lay.keys, s.color_mode, tuple(s.key_color), notes)
-    key_mat = materials.key_material(s.glow_strength, base_glow=0.04)
-    cyl = cylinder_mesh("MM Cylinder")
-    frame_mat = materials.solid_material("MM Frame", (0.03, 0.03, 0.035), 0.6, 0.35)
-    brass = materials.solid_material("MM Brass", (0.85, 0.6, 0.3), 0.75, 0.3)
-    cyl.materials.append(frame_mat)  # default for cylinders; objects override per slot
-
-    key_objects = build_keys(lay, colors, key_mat, colls["Instrument"])
-    if s.resonators:
-        build_resonators(lay, cyl, brass, colls["Instrument"])
-    if s.show_frame and lay.kind in ("PIANO", "LINE"):
-        build_frame(lay, cyl, frame_mat, colls["Instrument"])
-    launcher_mat = materials.launcher_material()
-    launchers = build_launchers(lay, plan, prm, colors, cyl, launcher_mat, frame_mat, colls["Launchers"],
-                                s.key_width + s.key_gap)
-    step(0.2)
-
-    sphere = sphere_mesh("MM Marble", prm.ball_radius)
-    _assign_material(sphere, materials.marble_material(s.ball_style))
-    marble_objects = build_marbles(plan, colors, sphere, colls["Marbles"], tmap, s.ball_style == "NOTE")
-    animate_keys(key_objects, plan, tmap, s.glow_decay, s.key_bounce)
-    animate_launchers(launchers, plan, tmap)
-    step(0.45)
-
-    if s.stage:
-        build_stage(scene, lay, colls["Stage"])
-    if s.camera_mode != "NONE":
-        build_camera(scene, lay, plan, colls["Stage"], frame_end, s.camera_mode)
-    audio_path = setup_audio(scene, s, notes, lay, tmap, stem, warnings,
-                             progress=lambda f: step(0.5 + 0.45 * f))
-    configure_scene(scene, s, frame_end, warnings)
+    try:
+        key_objects, marble_objects, audio_path = _build(scene, s, notes, lay, prm, plan, tmap, frame_end,
+                                                         wav_path, warnings, step)
+    except Exception:
+        clear_generated(scene)  # never leave a half-built scene behind
+        raise
     step(1.0)
     return BuildResult(
         scene=scene,

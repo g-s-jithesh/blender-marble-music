@@ -13,6 +13,7 @@ import bpy
 from .animation import TAG
 
 GLOW_PROP = "mm_glow"
+PREV_WORLD = "mm_previous_world"
 
 
 def _new_material(name: str):
@@ -143,6 +144,8 @@ def solid_material(name: str, color, metallic: float = 0.0, roughness: float = 0
 def dark_world(scene, color=(0.012, 0.014, 0.022), strength: float = 1.0):
     world = scene.world
     if world is None or not world.get(TAG):
+        if world is not None and PREV_WORLD not in scene:
+            scene[PREV_WORLD] = world  # keeps a user on it; restored by clear_generated
         world = bpy.data.worlds.new("MM World")
         world[TAG] = True
         scene.world = world

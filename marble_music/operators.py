@@ -35,7 +35,7 @@ def refresh_tracks(settings, data: midi.MidiData, path: str) -> None:
         item.label = track.label() + ("  [drums]" if track.is_drum else "")
         item.notes = len(track.notes)
         item.drums = track.is_drum
-        item.use = not track.is_drum
+        item.use = (not track.is_drum) or settings.include_drums
     settings.track_index = 0
     settings.loaded_path = path
     settings.midi_duration = data.duration
@@ -145,6 +145,10 @@ class MM_OT_generate(bpy.types.Operator):
                                       progress=lambda f: wm.progress_update(int(100 * f)))
         except Exception as exc:  # report instead of leaving a half-built scene unexplained
             traceback.print_exc()
+            if scene is not source:  # drop the scene this run created
+                if context.window is not None:
+                    context.window.scene = source
+                bpy.data.scenes.remove(scene)
             self.report({"ERROR"}, f"Generation failed: {exc}")
             return {"CANCELLED"}
         finally:

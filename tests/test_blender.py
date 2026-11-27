@@ -123,21 +123,23 @@ def test_user_objects_survive_regeneration():
     assert scene.objects.get("My Cube") is mine
 
 
+@pytest.mark.skipif(not getattr(bpy.app.build_options, "audaspace", True), reason="no audio in this build")
 def test_audio_strip_is_aligned_and_packed():
     scene, s = new_scene("audio", audio_mode="SYNTH", pack_audio=True)
     result = builder.generate(scene, s, NOTES, stem="test")
     _, plan, tmap = replan(scene, s, NOTES)
-    strips = [st for st in scene.sequence_editor.strips if st.name.startswith(builder.AUDIO_STRIP)]
+    strips = [st for st in builder._strips(scene) if st.name.startswith(builder.AUDIO_STRIP)]
     assert len(strips) == 1
     strip = strips[0]
-    assert strip.frame_final_start == tmap.frame0
+    start = strip.left_handle if "left_handle" in strip.bl_rna.properties else strip.frame_final_start
+    assert start == tmap.frame0
     assert strip.sound.packed_file is not None
     with wave.open(result.audio_path) as fh:
         seconds = fh.getnframes() / fh.getframerate()
     assert seconds > NOTES[-1].start
     assert scene.sync_mode == "AUDIO_SYNC"
     builder.generate(scene, s, NOTES, stem="test")
-    assert len([st for st in scene.sequence_editor.strips if st.name.startswith(builder.AUDIO_STRIP)]) == 1
+    assert len([st for st in builder._strips(scene) if st.name.startswith(builder.AUDIO_STRIP)]) == 1
 
 
 def test_bloom_compositor_and_render_settings():
@@ -145,10 +147,12 @@ def test_bloom_compositor_and_render_settings():
     result = builder.generate(scene, s, NOTES)
     assert not result.warnings
     assert scene.render.fps == 30 and scene.render.engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
-    tree = scene.compositing_node_group
-    assert tree is not None and tree.get(TAG)
-    glare = tree.nodes["MM Bloom"]
-    assert glare.inputs["Type"].default_value == "Bloom"
+    if hasattr(scene, "compositing_node_group"):  # 5.x
+        tree = scene.compositing_node_group
+        assert tree is not None and tree.get(TAG)
+        assert tree.nodes["MM Bloom"].inputs["Type"].default_value == "Bloom"
+    else:  # 4.x
+        assert "MM Bloom" in scene.node_tree.nodes
     assert scene.camera is not None and scene.camera.get(TAG)
 
 

@@ -48,12 +48,26 @@ def ensure_action(id_data, name: str):
     return anim.action
 
 
+_ENSURE_TAKES_GROUP = None
+
+
+def _ensure_takes_group(action) -> bool:
+    """``group_name`` was added to fcurve_ensure_for_datablock in Blender 5.0 (absent in 4.4/4.5)."""
+    global _ENSURE_TAKES_GROUP
+    if _ENSURE_TAKES_GROUP is None:
+        func = type(action).bl_rna.functions.get("fcurve_ensure_for_datablock")
+        _ENSURE_TAKES_GROUP = func is not None and "group_name" in {p.identifier for p in func.parameters}
+    return _ENSURE_TAKES_GROUP
+
+
 def ensure_fcurve(id_data, data_path: str, index: int = 0, group: str = ""):
     """F-Curve for ``id_data.<data_path>[index]``, created if needed."""
     action = ensure_action(id_data, f"MM {id_data.name}")
     ensure = getattr(action, "fcurve_ensure_for_datablock", None)
     if ensure is not None:  # Blender 4.4+ layered actions
-        return ensure(id_data, data_path, index=index, group_name=group)
+        if _ensure_takes_group(action):
+            return ensure(id_data, data_path, index=index, group_name=group)
+        return ensure(id_data, data_path, index=index)
     fcurves = action.fcurves  # Blender 4.2 / 4.3
     fcurve = fcurves.find(data_path, index=index)
     if fcurve is None:

@@ -71,6 +71,12 @@ class MM_TrackItem(bpy.types.PropertyGroup):
     use: BoolProperty(name="Use", default=True, description="Animate this track")
 
 
+def _drums_changed(self, context):
+    for item in self.tracks:
+        if item.drums:
+            item.use = self.include_drums
+
+
 class MM_Settings(bpy.types.PropertyGroup):
     # Source -------------------------------------------------------------
     source: EnumProperty(name="Source", items=SOURCES, default="MIDI")
@@ -80,8 +86,9 @@ class MM_Settings(bpy.types.PropertyGroup):
     loaded_path: StringProperty(description="File the track list was read from")
     midi_duration: FloatProperty()
     include_drums: BoolProperty(
-        name="Drum Channel", default=False,
-        description="Also animate General MIDI percussion (channel 10)",
+        name="Drum Channel", default=False, update=_drums_changed,
+        description="Animate General MIDI percussion (channel 10): ticks drum tracks and keeps drum notes "
+                    "inside mixed tracks",
     )
     time_start: FloatProperty(name="Start", default=0.0, min=0.0, unit="TIME_ABSOLUTE",
                               description="Song time to start from")
@@ -112,7 +119,7 @@ class MM_Settings(bpy.types.PropertyGroup):
     gravity: FloatProperty(name="Gravity", default=9.81, min=0.5, max=50.0, unit="ACCELERATION")
     ball_radius: FloatProperty(name="Marble Size", default=0.085, min=0.01, max=0.5, unit="LENGTH")
     restitution: FloatProperty(name="Bounciness", default=0.6, min=0.0, max=1.0,
-                               description="How much speed a marble keeps when it bounces off a key")
+                               description="How high a marble bounces off its last key before falling away")
     min_gap: FloatProperty(name="Shortest Hop", default=0.12, min=0.05, max=2.0, unit="TIME_ABSOLUTE",
                            description="Bounce Chain: notes closer than this go to another marble")
     max_gap: FloatProperty(name="Longest Hop", default=1.5, min=0.2, max=8.0, unit="TIME_ABSOLUTE",

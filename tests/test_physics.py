@@ -83,7 +83,7 @@ def test_struck_marbles_leave_the_instrument_and_reach_the_floor():
         r = plan.params.ball_radius
         for life in plan.lives:
             end = life.arcs[-1].p1
-            assert end[2] == pytest.approx(lay.floor_z + r, abs=1e-6) or life.arcs[-1].duration == pytest.approx(3.0)
+            assert end[2] == pytest.approx(lay.floor_z + r, abs=1e-6) or life.arcs[-1].duration == pytest.approx(10.0)
             assert not any(k.contains_xy(end[0], end[1]) for k in lay.keys.values())
 
 
@@ -94,7 +94,7 @@ def test_pipes_fire_constant_velocity_per_key():
         by_key.setdefault(life.launcher, set()).add(tuple(round(v, 9) for v in life.arcs[0].v0))
     assert all(len(v) == 1 for v in by_key.values())
     key = lay.keys[60]
-    assert close(next(iter(by_key[("pipe", 60)])), pipe_velocity(key, plan.params), 1e-9)
+    assert close(next(iter(by_key[("pipe", 60)])), pipe_velocity(key, plan.params, lay), 1e-9)
     assert len(plan.launches) == len(NOTES)
 
 
@@ -128,3 +128,15 @@ def test_bad_parameters_raise():
     with pytest.raises(ValueError):
         plan_marbles([midi.Note(0, 1, 60)], lay, PhysicsParams(gravity=0))
     assert plan_marbles([], lay).lives == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("mode", ["PIPES", "CANNON"])
+@pytest.mark.parametrize("extreme", [dict(flight_time=0.2), dict(gravity=0.5), dict(gravity=50.0, flight_time=4.0)],
+                         ids=["short flight", "low gravity", "high gravity"])
+def test_launched_marbles_come_down_and_miss_other_keys(kind, mode, extreme):
+    lay, plan = plan_for(kind, mode, **extreme)
+    for life in plan.lives:
+        assert life.arcs[0].v1[2] <= -plan.params.descent_speed + 1e-9
+    assert _penetrations(lay, plan) == []
+    assert plan.warnings == []
