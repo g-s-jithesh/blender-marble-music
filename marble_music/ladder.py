@@ -37,12 +37,14 @@ from .physics import Arc
 
 SHAPES = ("ZIGZAG", "STAIRS")
 TILT_LIMIT = 70.0  # degrees: anything steeper would be a wall, not a platform
-FAST_WARNING = 25.0  # m/s: warn when rests make the marble this fast (about a 2.5 s rest)
+REFERENCE_RADIUS = 0.03  # speeds and distances in LadderParams are given for a marble this size
+FALL_WARNING = 1000.0  # warn when one fall between two notes is longer than this many marble radii
 MIN_RESTITUTION = 0.1
 _RESTITUTIONS = (0.95, 0.85, 0.75, 0.65, 0.55, 0.45, 0.35, 0.25, 0.15, 0.1)
 _DEAD = (0.05, 0.02)  # only when nothing livelier can make the next note
 _ANGLE_STEP = 2  # degrees between candidate outgoing directions
-_SAMPLE = 0.008  # metres between collision samples along the ball's path
+_SAMPLE = 0.004  # metres between collision samples along the ball's path (3 cm marble)
+_CONTACT_TOL = 1e-5  # metres: a flight may touch its own platform only at the contact itself
 
 
 @dataclass
@@ -55,13 +57,14 @@ class LadderParams:
     platform_depth: float = 0.1  # along y, for the 3D slab (the planner works in x-z)
     shape: str = "ZIGZAG"
     step: float = 0.14  # sideways distance between rungs the ladder aims for (m)
+    # The next three are for a REFERENCE_RADIUS marble; the planner scales them with ball_radius.
     speed: float = 1.0  # sideways speed the staircase aims for (m/s)
-    drop: float = 0.3  # step-down per note the ladder aims for, as a fraction of g * dt^2
     max_drop: float = 0.8  # never aim to fall further than this between two notes (m)
-    bounciness: float = 0.6  # preferred coefficient of restitution
-    max_tilt: float = 40.0  # preferred steepest platform (degrees)
-    column: float = 0.8  # the ladder turns back towards x = 0 beyond this (m; 0: never)
     max_speed: float = 3.5  # speeds above this are avoided where the rhythm allows (m/s)
+    drop: float = 0.3  # step-down per note the ladder aims for, as a fraction of g * dt^2
+    bounciness: float = 0.6  # preferred coefficient of restitution
+    max_tilt: float = 58.0  # steepest platform the ladder turns on, and preferred limit (degrees)
+    column: float = 0.8  # the ladder turns back towards x = 0 beyond this (m; 0: never)
     entry_height: float = 0.0  # opening drop onto the first platform (0: automatic)
     merge: float = 0.06  # notes closer than this share one bounce (chords)
     tail: float = 1.5  # seconds the ball keeps falling after the last note
@@ -190,9 +193,9 @@ def platform_segment(position, normal, width, p: LadderParams):
 
 
 def sample_arc(p0, v0, duration, g, spacing=_SAMPLE) -> list:
-    """Points of a 2D ballistic arc, at most *spacing* apart."""
+    """Points of a 2D ballistic arc, at most *spacing* apart (up to 20 000 points)."""
     speed = max(math.hypot(*v0), math.hypot(v0[0], v0[1] - g * duration))
-    n = max(2, min(4000, int(math.ceil(speed * duration / spacing))))
+    n = max(2, min(20000, int(math.ceil(speed * duration / spacing))))
     pts = []
     for i in range(n + 1):
         t = duration * i / n
@@ -201,20 +204,27 @@ def sample_arc(p0, v0, duration, g, spacing=_SAMPLE) -> list:
 
 
 class _World:
-    """Platforms and the ball's path so far, in a spatial hash for collision tests (with undo)."""
+    """Platforms and the ball's path so far, in a spatial hash for collision tests (with undo).
 
-    CELL = 0.15
+    A platform is its mid-plane segment; the marble's centre must stay at least
+    ``clear`` (radius + half the thickness) from it, which keeps the marble out
+    of the slab and its corners. Only the flights arriving at and leaving a
+    platform may touch it, and only at the contact point.
+    """
 
-    def __init__(self, p: LadderParams):
+    def __init__(self, p: LadderParams, scale: float):
         self.p = p
+        self.k = scale
+        self.cell = 0.15 * scale
         self.clear = p.ball_radius + p.platform_thickness / 2.0
-        self.platforms = []  # (a, b, cells)
+        self.margin = 1e-4 * scale  # extra room from platforms a flight does not touch
+        self.platforms = []  # (a, b, cells, centre x, centre z, reach^2)
         self.paths = []  # cells touched, per path
         self.plat_cells = defaultdict(list)
         self.point_cells = defaultdict(list)  # cell -> [(x, z, path index)]
 
     def _cells(self, lo_x, lo_z, hi_x, hi_z):
-        c = self.CELL
+        c = self.cell
         for i in range(math.floor(lo_x / c), math.floor(hi_x / c) + 1):
             for j in range(math.floor(lo_z / c), math.floor(hi_z / c) + 1):
                 yield (i, j)
@@ -223,18 +233,24 @@ class _World:
     def _box(a, b, pad):
         return (min(a[0], b[0]) - pad, min(a[1], b[1]) - pad, max(a[0], b[0]) + pad, max(a[1], b[1]) + pad)
 
+    def _reach(self, a, b):
+        """Centre of segment a-b and the squared radius beyond which nothing can be within clear of it."""
+        cx, cz = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+        reach = math.dist(a, b) / 2.0 + self.clear + self.margin
+        return cx, cz, reach * reach
+
     def push(self, a, b, pts):
         """Add a platform and the path that leaves it."""
         index = len(self.platforms)
-        cells = list(self._cells(*self._box(a, b, self.clear)))
+        cells = list(self._cells(*self._box(a, b, self.clear + self.margin)))
         for cell in cells:
             self.plat_cells[cell].append(index)
-        self.platforms.append((a, b, cells))
+        self.platforms.append((a, b, cells, *self._reach(a, b)))
         self.push_path(pts)
 
     def push_path(self, pts):
         index = len(self.paths)
-        c = self.CELL
+        c = self.cell
         cells = []
         for q in pts:
             cell = (math.floor(q[0] / c), math.floor(q[1] / c))
@@ -242,11 +258,16 @@ class _World:
             cells.append(cell)
         self.paths.append(cells)
 
-    def taken(self, contact) -> bool:
-        """Is the spot under *contact* (where the next platform must go) crossed by an earlier path?"""
-        p = self.p
-        cx, cz = contact[0], contact[1] - self.clear
-        radius = p.platform_min_width / 2.0 + self.clear
+    def pop(self):
+        """Undo the last push()."""
+        for cell in self.paths.pop():
+            self.point_cells[cell].pop()
+        cells = self.platforms.pop()[2]
+        for cell in cells:
+            self.plat_cells[cell].pop()
+
+    def _crossed(self, cx, cz, radius) -> bool:
+        """Does an earlier flight (not the one arriving now) pass within *radius* of (cx, cz)?"""
         arriving = len(self.paths) - 1
         for cell in self._cells(cx - radius, cz - radius, cx + radius, cz + radius):
             for x, z, path in self.point_cells.get(cell, ()):
@@ -254,65 +275,64 @@ class _World:
                     return True
         return False
 
-    def free_run(self, start, direction, length, step=0.06) -> float:
+    def taken(self, contact) -> bool:
+        """Is the spot under *contact* (where the next platform must go) crossed by an earlier path?"""
+        return self._crossed(contact[0], contact[1] - self.clear, self.p.platform_min_width / 2.0 + self.clear)
+
+    def free_run(self, start, direction, length) -> float:
         """How far a low run from *start* towards *direction* (+1/-1) gets before an earlier flight."""
-        p = self.p
-        radius = p.platform_min_width / 2.0 + self.clear + 0.01
-        arriving = len(self.paths) - 1
+        step = 0.06 * self.k
+        radius = self.p.platform_min_width / 2.0 + self.clear + 0.01 * self.k
         travelled = 0.0
         while travelled < length:
             travelled += step
-            cx, cz = start[0] + direction * travelled, start[1] - self.clear - 0.05 * travelled
-            for cell in self._cells(cx - radius, cz - radius, cx + radius, cz + radius):
-                for x, z, path in self.point_cells.get(cell, ()):
-                    if path != arriving and (x - cx) ** 2 + (z - cz) ** 2 < radius * radius:
-                        return travelled
+            if self._crossed(start[0] + direction * travelled, start[1] - self.clear - 0.05 * travelled, radius):
+                return travelled
         return length
-
-    def pop(self):
-        """Undo the last push()."""
-        for cell in self.paths.pop():
-            self.point_cells[cell].pop()
-        _, _, cells = self.platforms.pop()
-        for cell in cells:
-            self.plat_cells[cell].pop()
 
     def blocked(self, a, b, pts) -> bool:
         """Would platform a-b, touched at pts[0] and left along pts, hit anything?"""
-        gap = self.p.platform_thickness + 0.008
+        gap = self.p.platform_thickness + 0.008 * self.k
         near = set()
         for cell in self._cells(*self._box(a, b, max(gap, self.clear))):
             near.update(self.plat_cells.get(cell, ()))
         for index in near:
-            pa, pb, _ = self.platforms[index]
+            pa, pb = self.platforms[index][:2]
             if _seg_seg(a, b, pa, pb) < gap:
                 return True
+        # Earlier flights must miss the new platform; the arriving one touches it only at the contact.
+        cx, cz, reach2 = self._reach(a, b)
         arriving = len(self.paths) - 1
-        for cell in self._cells(*self._box(a, b, self.clear)):
+        for cell in self._cells(*self._box(a, b, self.clear + self.margin)):
             for x, z, path in self.point_cells.get(cell, ()):
-                tol = 0.002 if path == arriving else 1e-4  # the arrival ends touching this platform
-                if _seg_dist((x, z), a, b) < self.clear - tol:
+                if (x - cx) ** 2 + (z - cz) ** 2 >= reach2:
+                    continue
+                need = self.clear - _CONTACT_TOL if path == arriving else self.clear + self.margin
+                if _seg_dist((x, z), a, b) < need:
                     return True
-        c = self.CELL
+        # The departing flight leaves the new platform and must miss every other one.
+        c = self.cell
+        own = self.clear - _CONTACT_TOL
         for q in pts[1:]:
-            if _seg_dist(q, a, b) < self.clear - 0.002:
+            if (q[0] - cx) ** 2 + (q[1] - cz) ** 2 < reach2 and _seg_dist(q, a, b) < own:
                 return True
             for index in self.plat_cells.get((math.floor(q[0] / c), math.floor(q[1] / c)), ()):
-                pa, pb, _ = self.platforms[index]
-                if _seg_dist(q, pa, pb) < self.clear - 1e-4:
+                pa, pb, _, px, pz, preach2 = self.platforms[index]
+                if (q[0] - px) ** 2 + (q[1] - pz) ** 2 < preach2 and \
+                        _seg_dist(q, pa, pb) < self.clear + self.margin:
                     return True
         return False
 
 
-def _entry(groups, p: LadderParams, min_step: float):
+def _entry(groups, p: LadderParams, min_step: float, scale: float):
     """Height of the opening drop: enough speed for the first notes (no bounce adds energy)."""
     if p.entry_height > 0.0:
         return p.entry_height
     gaps = [b[0] - a[0] for a, b in zip(groups[:9], groups[1:9])]
     first_gap = gaps[0] if gaps else 0.4
-    pace = max(p.speed, 1.25 * min_step / max(0.02, min(gaps, default=first_gap)))
+    pace = max(p.speed * scale, 1.25 * min_step / max(0.02, min(gaps, default=first_gap)))
     need = (1.3 * pace) ** 2 / (2.0 * p.gravity)
-    return min(1.5, max(0.12, need, 0.5 * p.gravity * min(first_gap, 0.35) ** 2))
+    return min(1.5 * scale, max(0.12 * scale, need, 0.5 * p.gravity * min(first_gap, 0.35) ** 2))
 
 
 class _Planner:
@@ -320,18 +340,21 @@ class _Planner:
     PER_SIDE = 12  # ... plus the best few heading each way
     MAX_BACK = 12  # how far back a dead end may undo earlier bounces
 
-    def __init__(self, p: LadderParams, groups):
+    def __init__(self, p: LadderParams, groups, progress=None):
         self.p = p
         self.groups = groups
+        self.progress = progress
         self.g = p.gravity
+        self.k = p.ball_radius / REFERENCE_RADIUS  # lengths and speeds below scale with the marble
+        self.speed, self.max_drop, self.max_speed = p.speed * self.k, p.max_drop * self.k, p.max_speed * self.k
         self.soft_tilt = math.cos(math.radians(p.max_tilt))
         self.hard_tilt = math.cos(math.radians(TILT_LIMIT))
         self.tan_tilt = math.tan(math.radians(min(p.max_tilt, TILT_LIMIT)))
         self.e_pref = max(MIN_RESTITUTION, min(1.0, p.bounciness))
         self.restitutions = tuple(sorted({*_RESTITUTIONS, round(self.e_pref, 3)}, reverse=True))
         self.directions = [math.radians(d) for d in range(-84, 89, _ANGLE_STEP)]
-        self.min_step = p.platform_min_width + p.platform_thickness + 0.02  # neighbours never touch
-        self.spacing = min(_SAMPLE, (p.ball_radius + p.platform_thickness / 2.0) / 3.0)
+        self.min_step = p.platform_min_width + p.platform_thickness + 0.02 * self.k  # neighbours never touch
+        self.spacing = min(_SAMPLE * self.k, (p.ball_radius + p.platform_thickness / 2.0) / 6.0)
 
     def _run_time(self, i) -> float:
         """Seconds from note *i* until the next gap long enough to turn around in (at most 3)."""
@@ -344,7 +367,7 @@ class _Planner:
 
     def candidates(self, i, pos, v_in, side, world=None):
         """Physically possible bounces at note *i*, best first."""
-        p, g = self.p, self.g
+        p, g, k = self.p, self.g, self.k
         last = i + 1 == len(self.groups)
         dt = p.tail if last else self.groups[i + 1][0] - self.groups[i][0]
         # A turn needs the ball to fall about as fast as it moves sideways: only on slower notes.
@@ -353,9 +376,9 @@ class _Planner:
         # Sideways speed barely changes on flat platforms, so a run is paced by its fastest notes.
         upcoming = [self.groups[j + 1][0] - self.groups[j][0] for j in range(i, min(i + 8, len(self.groups) - 1))]
         fastest = max(0.02, min(upcoming, default=dt))
-        pace = max(p.speed, 1.25 * self.min_step / fastest)
+        pace = max(self.speed, 1.25 * self.min_step / fastest)
         need = 1.1 * self.min_step / fastest  # any slower and the next fast notes' platforms collide
-        run = max(1.2 * self.min_step, min(1.5, pace * dt))
+        run = max(1.2 * self.min_step, min(1.5 * k, pace * dt))
         # Steady bouncing on flat platforms loses exactly the energy of this drop per note; aiming
         # lower would make a run speed up note after note (and it can barely brake again).
         natural = g * dt * dt * (1.0 - self.e_pref) / (2.0 * (1.0 + self.e_pref))
@@ -368,19 +391,22 @@ class _Planner:
                 want = -math.copysign(1.0, pos[0])  # head back towards the middle
                 dx_target = max(self.min_step, min(run, turn_reach))
                 drop_target = p.drop * g * dt * dt
-        drop_target = max(0.004, min(p.max_drop, drop_target))
-        # A run that cannot turn must not head into the curtain left by an earlier long fall.
+        drop_target = max(0.004 * k, min(self.max_drop, drop_target))
+        # Do not head into the curtain left by an earlier long fall: a run that cannot turn would
+        # be trapped, and even one that can needs a few notes to do it.
         blocked_way = {1.0: 0.0, -1.0: 0.0}
         if world is not None and not last:
-            length = 1.2 * max(self.min_step, max(pace, abs(v_in[0])) * self._run_time(i + 1)) + 0.1
+            ahead = self.groups[min(i + 6, len(self.groups) - 1)][0] - self.groups[i][0]  # the next few notes
+            horizon = min(3.0, max(self._run_time(i + 1), ahead))
+            length = 1.2 * max(self.min_step, max(pace, abs(v_in[0])) * horizon) + 0.1 * k
             for sd in blocked_way:
                 if world.free_run(pos, sd, length) < length:
                     blocked_way[sd] = 8.0
-        descend = min(0.6, 0.15 * g * dt)  # the ball must come down onto the next platform
-        out = self._score(i, pos, v_in, dt, last, want, dx_target, drop_target, pace, need, can_turn,
+        descend = min(0.6 * k, 0.15 * g * dt)  # the ball must come down onto the next platform
+        out = self._score(pos, v_in, dt, last, want, dx_target, drop_target, need, can_turn,
                           blocked_way, descend, self.restitutions)
         if not out:  # e.g. far too fast after a very long rest: allow deader platforms and any approach
-            out = self._score(i, pos, v_in, dt, last, want, dx_target, drop_target, pace, need, can_turn,
+            out = self._score(pos, v_in, dt, last, want, dx_target, drop_target, need, can_turn,
                               blocked_way, -math.inf, self.restitutions + _DEAD)
         # Worth trying: the best overall, plus the best few heading each way (so a blocked
         # direction cannot hide the other one behind dozens of near-identical options).
@@ -394,7 +420,7 @@ class _Planner:
                 tries.append(c)
         return dt, tries
 
-    def _score(self, i, pos, v_in, dt, last, want, dx_target, drop_target, pace, need, can_turn,
+    def _score(self, pos, v_in, dt, last, want, dx_target, drop_target, need, can_turn,
                blocked_way, descend, restitutions):
         p, g = self.p, self.g
         out = []
@@ -422,11 +448,11 @@ class _Planner:
                         dx, drop = abs(nxt[0] - pos[0]), pos[1] - nxt[1]
                         speed = math.hypot(*arrive)
                         score = (3.0 * ((dx - dx_target) / dx_target) ** 2
-                                 + 2.0 * ((drop - drop_target) / max(drop_target, 0.03)) ** 2
-                                 + 2.0 * (e - self.e_pref) ** 2 + 2.0 * flat
+                                 + 2.0 * ((drop - drop_target) / max(drop_target, 0.03 * self.k)) ** 2
+                                 + 4.0 * (e - self.e_pref) ** 2 + 2.0 * flat
                                  + (0.0 if n[1] >= self.soft_tilt else 2.0 + 6.0 * (self.soft_tilt - n[1]))
                                  + (0.0 if sd == want else 1.0)
-                                 + 0.5 * max(0.0, speed - p.max_speed) ** 2
+                                 + 0.5 * (max(0.0, speed - self.max_speed) / self.k) ** 2
                                  + 6.0 * max(0.0, (need - abs(v_out[0])) / need) ** 2
                                  + blocked_way[sd])
                         if p.column > 0.0 and can_turn:  # runs that cannot turn must run on
@@ -439,20 +465,21 @@ class _Planner:
         """Platform widths to try, widest first, leaving room for the neighbours on both sides."""
         p = self.p
         room = min((math.dist(pos, q) for q in (prev, nxt) if q is not None), default=math.inf)
-        widest = min(p.platform_width, 2.0 * (room - p.platform_thickness - 0.014) - p.platform_min_width)
+        widest = min(p.platform_width,
+                     2.0 * (room - p.platform_thickness - 0.014 * self.k) - p.platform_min_width)
         widest = max(p.platform_min_width, widest)
         return sorted({widest, 0.5 * (widest + p.platform_min_width), p.platform_min_width}, reverse=True)
 
     def plan(self):
         p, g, groups = self.p, self.g, self.groups
-        world = _World(p)
-        height = _entry(groups, p, self.min_step)
+        world = _World(p, self.k)
+        height = _entry(groups, p, self.min_step, self.k)
         fall = math.sqrt(2.0 * height / g)
         world.push_path(sample_arc((0.0, height), (0.0, 0.0), fall, g, self.spacing))
         start = ((0.0, 0.0), (0.0, -g * fall), -1.0)  # position, arriving velocity, last sideways direction
-        levels = []  # per bounce: [state, dt, candidates, next index, choice]
+        levels = []  # per bounce: [state, dt, candidates, next index, (choice, next state), forced]
         budget = 20 * len(groups) + 200  # backtracking steps
-        frontier = stuck = 0
+        frontier = 0
         i = 0
         while i < len(groups):
             if i == len(levels):
@@ -460,9 +487,9 @@ class _Planner:
                 dt, cands = self.candidates(i, *state, world)
                 if not cands:
                     raise ValueError(f"no physical bounce reaches note {i + 1}")
-                levels.append([state, dt, cands, 0, None])
+                levels.append([state, dt, cands, 0, None, False])
             level = levels[i]
-            state, dt, cands, k, _ = level
+            state, dt, cands, k = level[:4]
             pos = state[0]
             prev = levels[i - 1][0][0] if i else None
             choice = None
@@ -491,29 +518,36 @@ class _Planner:
                 pts = sample_arc(pos, v_out, dt, g, self.spacing)
                 a, b = platform_segment(pos, n, p.platform_min_width, p)
                 choice = (sd, v_out, n, e, p.platform_min_width, a, b, pts)
-                stuck += 1
                 level[3] = len(cands)
+                level[5] = True
             sd, v_out, n, e, width, a, b, pts = choice
             world.push(a, b, pts)
             nxt = pts[-1]
             new_side = math.copysign(1.0, v_out[0]) if abs(v_out[0]) > 1e-6 else state[2]
             level[4] = (choice, (nxt, (v_out[0], v_out[1] - g * dt), new_side))
             i += 1
-            frontier = max(frontier, i)
+            if i > frontier:
+                frontier = i
+                if self.progress is not None and (i % 25 == 0 or i == len(groups)):
+                    self.progress(i / len(groups))
 
         bounces = []
         t0 = groups[0][0]
         arcs = [Arc(t0 - fall, t0, (0.0, 0.0, height), (0.0, 0.0, 0.0), g)]
-        for (t, pitches, velocity), (state, dt, _, _, (choice, _)) in zip(groups, levels):
+        for (t, pitches, velocity), level in zip(groups, levels):
+            state, dt, (choice, _) = level[0], level[1], level[4]
             sd, v_out, n, e, width, a, b, pts = choice
             pos, v_in, _ = state
             bounces.append(Bounce(t, pos, n, e, width, tuple(sorted(pitches)), velocity, v_in, v_out))
             arcs.append(Arc(t, t + dt, (pos[0], 0.0, pos[1]), (v_out[0], 0.0, v_out[1]), g))
-        return bounces, arcs, stuck
+        return bounces, arcs, sum(1 for level in levels if level[5])
 
 
-def plan_ladder(notes, params: Optional[LadderParams] = None) -> LadderPlan:
-    """Plan one ball bouncing on a platform at every note (chords share a bounce)."""
+def plan_ladder(notes, params: Optional[LadderParams] = None, progress=None) -> LadderPlan:
+    """Plan one ball bouncing on a platform at every note (chords share a bounce).
+
+    *progress*, if given, is called with the fraction of notes placed so far.
+    """
     p = params or LadderParams()
     if p.gravity <= 0.0 or p.ball_radius <= 0.0:
         raise ValueError("gravity and ball radius must be positive")
@@ -522,14 +556,19 @@ def plan_ladder(notes, params: Optional[LadderParams] = None) -> LadderPlan:
     groups = group_notes(notes, max(0.0, p.merge))
     if not groups:
         raise ValueError("no notes to play")
-    bounces, arcs, stuck = _Planner(p, groups).plan()
+    bounces, arcs, forced = _Planner(p, groups, progress).plan()
     warnings = []
-    if stuck:
-        warnings.append(f"{stuck} bounce(s) pass close to other platforms (notes too fast for the ladder)")
-    fastest = max(math.hypot(*b.v_in) for b in bounces)
-    if fastest > FAST_WARNING:
-        warnings.append(f"Long rests make the marble fall a long way (up to {fastest:.0f} m/s): "
+    if forced:
+        warnings.append(f"{forced} of {len(bounces)} platforms could not be placed clear of the others and "
+                        "may overlap or be cut by the marble: try a smaller Marble Size or a slower Speed")
+    longest = max((a.position(a.t0)[2] - a.p1[2] for a in arcs[1:-1]), default=0.0)
+    if longest > FALL_WARNING * p.ball_radius:
+        warnings.append(f"Long rests make the marble fall a long way (up to {longest:.0f} m between two notes): "
                         "trim them with Start / End or a faster Speed")
+    xs = [b.position[0] for b in bounces]
+    if p.column > 0.0 and max(xs) - min(xs) > 20.0 * p.column:
+        warnings.append(f"Fast passages make the marble skip {max(xs) - min(xs):.0f} m sideways (it needs "
+                        "slower notes to turn around): a slower Speed keeps it a ladder")
     return LadderPlan(bounces, arcs, p, warnings)
 
 

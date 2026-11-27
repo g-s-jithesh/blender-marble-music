@@ -55,15 +55,18 @@ the velocity into it is reversed and scaled by the platform's bounciness `e`
 falling. For each note the planner picks where the marble should go next,
 solves the platform's tilt `n` (along `v_out - v_in`) and bounciness from that,
 and keeps it only if neither the platform nor the flight touches anything
-else. Notes closer than the **Chord Window** share one bounce.
+else (backing up a few notes when it paints itself into a corner; if a song
+is too fast for the marble size, Generate says how many platforms it could
+not place cleanly). Notes closer than the **Chord Window** share one bounce.
 
 Physics sets the shape. A marble that bounces every `dt` seconds on flat
 platforms can only step down about `g dt^2 (1 - e) / (2 (1 + e))` per note, and
 it can only turn around when it falls about as fast as it moves sideways. So
-steady notes make a zigzag ladder, fast runs skip sideways down gentle
-stairs, and long rests become long falls (a slow marble has no energy to lob
-itself up; trim very long rests with Start / End). The scale is real: a 3 cm
-marble on 16 cm platforms.
+steady notes make a zigzag ladder (up to about 7 notes a second for a 3 cm
+marble), faster runs skip sideways down gentle stairs, and long rests become
+long falls (a slow marble has no energy to lob itself up; trim very long
+rests with Start / End). The scale is real: a 3 cm marble on 16 cm platforms;
+a bigger marble needs slower notes to zigzag.
 
 ## Install
 

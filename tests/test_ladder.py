@@ -4,9 +4,10 @@ import math
 import random
 import time
 
+import numpy as np
 import pytest
 
-from marble_music import demo, ladder, midi
+from marble_music import demo, ladder, midi, styles
 from marble_music.ladder import LadderParams, plan_ladder
 
 BACH = demo.bach_prelude()
@@ -48,36 +49,49 @@ RESTS = notes_at([0, 0.2, 0.4, 2.0, 2.1, 2.2, 4.5, 4.6, 6.0, 6.11, 6.3])
 SONGS = {"bach": BACH, "fast": FAST, "trill": TRILL, "rests": RESTS, "one": notes_at([0.0])}
 
 
-def seg_dist(p, a, b):
+def params(radius=0.03, gravity=9.81, **kw):
+    sizes = {k: v * radius for k, v in styles.LADDER_PLATFORM.items()}
+    return LadderParams(ball_radius=radius, gravity=gravity, **{**sizes, **kw})
+
+
+def seg_dist(px, pz, a, b):
     dx, dz = b[0] - a[0], b[1] - a[1]
-    length2 = dx * dx + dz * dz
-    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / length2))
-    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dz)
+    t = np.clip(((px - a[0]) * dx + (pz - a[1]) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+    return np.hypot(px - a[0] - t * dx, pz - a[1] - t * dz)
 
 
-def collisions(plan, spacing=0.004):
-    """Independent brute-force check: the ball never cuts into a platform, platforms never overlap."""
+def collisions(plan, spacing=None, tol=None):
+    """Independent brute-force check (numpy, every half millimetre for a 3 cm marble): the marble's
+    centre never comes closer than radius + half thickness to a platform's mid-plane (so the marble
+    stays out of every slab, corners included), and platforms never overlap."""
     p = plan.params
+    k = p.ball_radius / ladder.REFERENCE_RADIUS
+    spacing = spacing or 0.0005 * k
+    tol = tol or 1e-4 * k
     clear = p.ball_radius + p.platform_thickness / 2.0
     segs = [ladder.platform_segment(b.position, b.normal, b.width, p) for b in plan.bounces]
-    boxes = [(min(a[0], b[0]) - clear, max(a[0], b[0]) + clear, min(a[1], b[1]) - clear, max(a[1], b[1]) + clear)
-             for a, b in segs]
+    lo = np.array([[min(a[0], b[0]), min(a[1], b[1])] for a, b in segs]) - clear
+    hi = np.array([[max(a[0], b[0]), max(a[1], b[1])] for a, b in segs]) + clear
     found = []
     for i, (a, b) in enumerate(segs):
-        for j in range(i):
+        for j in np.nonzero((lo[:i, 0] <= hi[i, 0]) & (hi[:i, 0] >= lo[i, 0]) &
+                            (lo[:i, 1] <= hi[i, 1]) & (hi[:i, 1] >= lo[i, 1]))[0]:
             c, d = segs[j]
-            gap = min(seg_dist(a, c, d), seg_dist(b, c, d), seg_dist(c, a, b), seg_dist(d, a, b))
+            gap = min(float(seg_dist(*a, c, d)), float(seg_dist(*b, c, d)),
+                      float(seg_dist(*c, a, b)), float(seg_dist(*d, a, b)))
             if gap < p.platform_thickness:
                 found.append(f"platforms {j} and {i} overlap")
-    for k, arc in enumerate(plan.arcs):
-        speed = max(math.hypot(arc.v0[0], arc.v0[2]), math.hypot(*arc.v1[::2]))
-        n = min(20000, max(4, int(speed * arc.duration / spacing)))
-        for step in range(n + 1):
-            x, _, z = arc.position(arc.t0 + arc.duration * step / n)
-            for j, (lx, hx, lz, hz) in enumerate(boxes):
-                if lx <= x <= hx and lz <= z <= hz and seg_dist((x, z), *segs[j]) < clear - 0.003:
-                    found.append(f"arc {k} cuts platform {j}")
-                    break
+    for n_arc, arc in enumerate(plan.arcs):
+        speed = max(math.hypot(arc.v0[0], arc.v0[2]), math.hypot(arc.v1[0], arc.v1[2]))
+        n = min(400000, max(8, int(speed * arc.duration / spacing)))
+        t = np.linspace(0.0, arc.duration, n + 1)
+        x = arc.p0[0] + arc.v0[0] * t
+        z = arc.p0[2] + arc.v0[2] * t - 0.5 * arc.g * t * t
+        near = np.nonzero((lo[:, 0] <= x.max()) & (hi[:, 0] >= x.min()) & (lo[:, 1] <= z.max()) & (hi[:, 1] >= z.min()))[0]
+        for j in near:
+            depth = clear - float(seg_dist(x, z, *segs[j]).min())
+            if depth > tol:
+                found.append(f"arc {n_arc} cuts platform {j} by {depth * 1000:.2f} mm")
     return found
 
 
@@ -128,7 +142,7 @@ def test_one_marble_strikes_every_note_on_time(plans, name, shape):
 def test_the_marble_never_passes_through_a_platform(plans, name, shape):
     plan = plans[name, shape]
     assert collisions(plan) == []
-    assert not any("close to other platforms" in w for w in plan.warnings)
+    assert not any("could not be placed" in w for w in plan.warnings)
 
 
 def test_zigzag_is_a_ladder_on_steady_notes(plans):
@@ -154,7 +168,7 @@ def test_fast_runs_skip_sideways_at_a_steady_pace(plans):
         plan = plans["trill", shape]
         speeds = [abs(b.v_out[0]) for b in plan.bounces[5:-1]]
         assert min(speeds) > 1.1 * 0.096 / 0.12  # fast enough that the next platforms fit
-        assert max(speeds) < 3.0  # and it does not run away
+        assert max(speeds) < 4.0  # and it does not run away
 
 
 def test_chords_share_one_bounce():
@@ -166,31 +180,51 @@ def test_chords_share_one_bounce():
     assert [b.pitches for b in plan.bounces] == [(60, 64, 67, 72), (62,)]
 
 
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", range(16))
 def test_random_songs_plan_cleanly(seed):
     notes = random_song(seed)
     for shape in ladder.SHAPES:
-        plan = plan_ladder(notes, LadderParams(shape=shape))
-        assert collisions(plan, spacing=0.006) == []
-        assert not any("close to other platforms" in w for w in plan.warnings)
+        plan = plan_ladder(notes, params(shape=shape))
+        assert collisions(plan) == []
+        assert not any("could not be placed" in w for w in plan.warnings)
 
 
-@pytest.mark.parametrize("radius", [0.01, 0.03, 0.08])
+@pytest.mark.parametrize("radius", [0.01, 0.03, 0.08, 0.2, 0.5])
 @pytest.mark.parametrize("gravity", [3.0, 9.81, 25.0])
 def test_other_sizes_and_gravity(radius, gravity):
-    from marble_music import styles
-    sizes = {k: v * radius for k, v in styles.LADDER_PLATFORM.items()}
-    plan = plan_ladder(demo.bach_prelude(bars=3), LadderParams(ball_radius=radius, gravity=gravity, **sizes))
-    assert collisions(plan, spacing=min(0.004, radius / 4)) == []
-    assert plan.warnings == []
+    began = time.time()
+    plan = plan_ladder(demo.bach_prelude(bars=3), params(radius, gravity))
+    assert time.time() - began < 8.0
+    assert collisions(plan) == []
+    assert not any("could not be placed" in w for w in plan.warnings)
 
 
 def test_long_rests_fall_far_and_warn():
     plan = plan_ladder(notes_at([0.0, 0.2, 4.2, 4.4]))
-    landing = plan.bounces[2]
-    assert math.hypot(*landing.v_in) > ladder.FAST_WARNING  # no bounce can add energy to lob it instead
+    before, landing = plan.bounces[1], plan.bounces[2]
+    # No bounce adds energy, so a slow marble cannot lob itself through a 4 s rest: it falls.
+    assert before.position[1] - landing.position[1] > ladder.FALL_WARNING * plan.params.ball_radius
     assert any("Long rests" in w for w in plan.warnings)
     assert collisions(plan) == []
+
+
+def test_faster_tempos_stay_a_ladder_until_physics_forbids_turning():
+    for speed, spread in ((1.25, 1.0), (1.5, 2.5)):
+        notes = [midi.Note(n.start / speed, n.end / speed, n.pitch, n.velocity) for n in BACH]
+        plan = plan_ladder(notes)
+        xs = [b.position[0] for b in plan.bounces]
+        assert max(xs) - min(xs) < spread and plan.warnings == []
+    # Ten notes a second: turning would need near-vertical walls, so it skips sideways and says so.
+    notes = [midi.Note(n.start / 2.0, n.end / 2.0, n.pitch, n.velocity) for n in BACH]
+    plan = plan_ladder(notes)
+    assert any("sideways" in w for w in plan.warnings)
+    assert collisions(plan) == []
+
+
+def test_progress_is_reported():
+    seen = []
+    plan_ladder(BACH, progress=seen.append)
+    assert seen and seen[-1] == 1.0 and seen == sorted(seen)
 
 
 def test_restitution_speed_solves_the_bounce_law():

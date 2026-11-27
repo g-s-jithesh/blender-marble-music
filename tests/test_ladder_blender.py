@@ -209,3 +209,20 @@ def test_no_camera_and_no_stage():
     builder.generate(scene, s, demo.bach_prelude(bars=1))
     names = {o.name for o in scene.objects}
     assert "MM Camera" not in names and "MM Wall" not in names and "MM Camera Rig" not in names
+
+
+def test_a_struck_platform_only_gives_away_from_the_marble(built):
+    scene, s, _, lplan, tmap = built
+    p = lplan.params
+    for obj in [o for o in generated(scene) if "mm_bounce" in o][:60]:
+        bounce = lplan.bounces[obj["mm_bounce"]]
+        dx, dz = find_fcurve(obj, "delta_location", 0), find_fcurve(obj, "delta_location", 2)
+        frame = tmap.frame(bounce.time)
+        assert dx.evaluate(frame) == pytest.approx(0.0, abs=1e-9)  # still in place at the strike
+        deepest = 0.0
+        for step in range(0, 60):
+            f = frame + step * 0.25
+            along = dx.evaluate(f) * bounce.normal[0] + dz.evaluate(f) * bounce.normal[1]
+            assert along <= 1e-9  # never towards the marble
+            deepest = min(deepest, along)
+        assert -0.5 * p.platform_thickness - 1e-9 <= deepest < 0.0

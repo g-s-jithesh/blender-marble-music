@@ -164,10 +164,12 @@ class MM_OT_generate(bpy.types.Operator):
             preview_in_viewport(context, scene)
         for warning in result.warnings:
             self.report({"WARNING"}, warning)
+        marbles = ("1 marble" if result.marbles == 1 else
+                   f"{result.marbles} marbles ({result.marble_objects} objects)")
         self.report(
             {"INFO"},
-            f"{result.notes} notes, {result.marbles} marbles ({result.marble_objects} objects), "
-            f"frames {result.frame_start}-{result.frame_end}, built in {result.seconds:.1f} s",
+            f"{result.notes} notes, {marbles}, frames {result.frame_start}-{result.frame_end}, "
+            f"built in {result.seconds:.1f} s",
         )
         return {"FINISHED"}
 

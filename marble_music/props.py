@@ -41,8 +41,9 @@ BALLS = [
     ("NOTE", "Note Colour", "Marbles take the colour of the key they strike"),
 ]
 CAMERAS = [
-    ("ORBIT", "Moving", "Camera swings gently around the instrument (Glass Keys: slow push-in)"),
-    ("STATIC", "Static", "Fixed camera"),
+    ("ORBIT", "Moving", "Camera swings gently around the instrument (Glass Keys: slow push-in; "
+                        "Ladder: follows the marble with a slow swing)"),
+    ("STATIC", "Static", "Fixed camera (Ladder: follows the marble without swinging)"),
     ("NONE", "None", "Do not create a camera"),
 ]
 LADDER_SHAPES = [
@@ -147,8 +148,9 @@ class MM_Settings(bpy.types.PropertyGroup):
                                            "(Ladder: the preferred bounciness of the platforms)")
     ladder_shape: EnumProperty(name="Shape", items=LADDER_SHAPES, default="ZIGZAG",
                                description="Ladder: how the platforms are arranged")
-    ladder_merge: FloatProperty(name="Chord Window", default=0.06, min=0.02, max=0.25, unit="TIME_ABSOLUTE",
-                                description="Ladder: notes this close together share one bounce")
+    ladder_merge: FloatProperty(name="Chord Window", default=0.06, min=0.02, max=0.12, unit="TIME_ABSOLUTE",
+                                description="Ladder: notes this close together share one bounce (they still "
+                                            "sound at their own times)")
     min_gap: FloatProperty(name="Shortest Hop", default=0.12, min=0.05, max=2.0, unit="TIME_ABSOLUTE",
                            description="Bounce Chain: notes closer than this go to another marble")
     max_gap: FloatProperty(name="Longest Hop", default=1.5, min=0.2, max=8.0, unit="TIME_ABSOLUTE",

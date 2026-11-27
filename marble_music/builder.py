@@ -922,36 +922,73 @@ def build_ladder_scenery(lplan, view, collection) -> None:
     wall.scale = (x1 - x0 + 2.0 * margin_x, z1 - z0 + 2.0 * margin_z, 1.0)
     _assign_material(wall.data, materials.wall_material())
 
-    bm = bmesh.new()
+    k = r + p.platform_thickness / 2.0  # mid-thickness of the slab, under the contact point
+    centres = [(b.position[0] - k * b.normal[0], b.position[1] - k * b.normal[1]) for b in lplan.bounces]
     rod = styles.LADDER_ROD_RADIUS * r
-    for bounce in lplan.bounces:
-        nx, nz = bounce.normal
-        k = r + p.platform_thickness / 2.0  # mid-thickness of the slab, under the contact point
-        x, z = bounce.position[0] - k * nx, bounce.position[1] - k * nz
-        _cylinder_into(bm, (x, p.platform_depth / 2.0 - 0.3 * p.platform_depth, z), (x, wall_y, z), rod, 8)
-        _cylinder_into(bm, (x, wall_y, z), (x, wall_y - 0.15 * r, z), rod * 2.6, 12)  # wall rosette
-    for face in bm.faces:
-        face.smooth = abs(face.normal.y) < 0.5
-    rods = new_object("MM Platform Rods", _mesh_from_bmesh("MM Platform Rods", bm), collection)
+    mesh = _y_cylinders_mesh("MM Platform Rods", centres, [
+        (0.2 * p.platform_depth, wall_y, rod, 8),  # from inside the slab's back half to the wall
+        (wall_y - 0.15 * r, wall_y, rod * 2.6, 12),  # a rosette on the wall
+    ])
+    rods = new_object("MM Platform Rods", mesh, collection)
     _assign_material(rods.data, materials.solid_material("MM Rod Metal", (0.03, 0.03, 0.033), 1.0, 0.3))
 
 
+def _y_cylinders_mesh(name: str, centres, kinds):
+    """One mesh holding, at every (x, z) in *centres*, a capped cylinder along Y for each
+    (y0, y1, radius, segments) in *kinds*. Built from a template, so it stays fast for thousands."""
+    import numpy as np
+
+    verts, faces, smooth = [], [], []
+    count = 0
+    xz = np.asarray(centres, dtype=np.float64).reshape(-1, 2)
+    for y0, y1, radius, segments in kinds:
+        angles = np.linspace(0.0, 2.0 * math.pi, segments, endpoint=False)
+        ring = np.stack([radius * np.cos(angles), radius * np.sin(angles)], axis=1)  # (segments, 2) in x, z
+        local = np.concatenate([np.column_stack([ring[:, 0], np.full(segments, y0), ring[:, 1]]),
+                                np.column_stack([ring[:, 0], np.full(segments, y1), ring[:, 1]])])
+        offsets = np.column_stack([xz[:, 0], np.zeros(len(xz)), xz[:, 1]])
+        block = (local[None, :, :] + offsets[:, None, :]).reshape(-1, 3)
+        verts.append(block)
+        per = 2 * segments
+        # Outward sides; the y0 cap faces -Y and the y1 cap +Y.
+        template = [(i, segments + i, segments + (i + 1) % segments, (i + 1) % segments) for i in range(segments)]
+        caps = [tuple(range(segments)), tuple(range(per - 1, segments - 1, -1))]
+        for c in range(len(xz)):
+            base = count + c * per
+            faces.extend(tuple(base + v for v in quad) for quad in template)
+            faces.extend(tuple(base + v for v in cap) for cap in caps)
+            smooth.extend([True] * segments + [False, False])
+        count += len(xz) * per
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(np.concatenate(verts).tolist() if verts else [], [], faces)
+    mesh.polygons.foreach_set("use_smooth", smooth)
+    mesh.update()
+    mesh[TAG] = True
+    return mesh
+
+
 def animate_platforms(platforms, lplan, tmap: TimeMap, glow_decay: float, bounce: float) -> None:
-    """Each platform flashes when struck and gives a little along its normal."""
+    """Each platform flashes when struck and gives a little along its normal.
+
+    The give only ever moves away from the marble (a critically damped dip and
+    recovery), so a platform never reaches into the marble it just launched.
+    """
     tau = max(0.04, glow_decay)
+    depth = min(bounce, 0.5 * lplan.params.platform_thickness)
+    give_tau = 0.035
 
     def glow(dt):
         return math.exp(-dt / tau)
 
     def wobble(dt):
-        return -bounce * math.exp(-dt / 0.06) * math.sin(2.0 * math.pi * 12.0 * dt)
+        return -depth * (dt / give_tau) * math.exp(1.0 - dt / give_tau)
 
     for obj, hit in zip(platforms, lplan.bounces):
         strength = 0.35 + 0.65 * hit.velocity / 127.0
         frames, values = impulse_keys([(hit.time, strength)], tmap, glow, 4.6 * tau, "max", growth=1.25)
         write_keys(ensure_fcurve(obj, f'["{GLOW_PROP}"]', 0, "Glow"), frames, values, "LINEAR")
-        if bounce > 0.0:
-            frames, values = impulse_keys([(hit.time, strength)], tmap, wobble, 0.25, "sum")
+        if depth > 0.0:
+            frames, values = impulse_keys([(hit.time, strength)], tmap, wobble, 12.0 * give_tau, "sum")
             for axis, component in ((0, hit.normal[0]), (2, hit.normal[1])):
                 write_keys(ensure_fcurve(obj, "delta_location", axis, "Give"), frames,
                            [v * component for v in values], "LINEAR")
@@ -1219,6 +1256,7 @@ def configure_scene(scene, s, frame_end: int, warnings: list) -> None:
     if hasattr(eevee, "taa_render_samples"):
         eevee.taa_render_samples = 64
     scene.render.use_motion_blur = True
+    scene.render.motion_blur_shutter = 0.5
     try:
         scene.view_settings.view_transform = "AgX"
     except TypeError:
@@ -1364,10 +1402,10 @@ def generate(scene, s, notes, *, stem: str = "marble_music", progress=None) -> B
 
 def _generate_ladder(scene, s, notes, stem, step, began, warnings) -> BuildResult:
     """The Ladder: one marble, a platform per bounce, a camera that follows it down."""
-    lplan = ladder_mod.plan_ladder(notes, ladder_params(s))
+    lplan = ladder_mod.plan_ladder(notes, ladder_params(s), progress=lambda f: step(0.2 * f))
     warnings.extend(lplan.warnings)
     plan = ladder_marble_plan(lplan)
-    step(0.1)
+    step(0.2)
 
     fps = scene_fps(scene)
     lead = max(0.5, -lplan.start + 0.5)
@@ -1376,7 +1414,7 @@ def _generate_ladder(scene, s, notes, stem, step, began, warnings) -> BuildResul
 
     wav_path = None
     if s.audio_mode == "SYNTH":
-        wav_path = synthesize_audio(scene, s, notes, None, stem, progress=lambda f: step(0.1 + 0.4 * f))
+        wav_path = synthesize_audio(scene, s, notes, None, stem, progress=lambda f: step(0.2 + 0.3 * f))
     step(0.5)
 
     clear_generated(scene)
