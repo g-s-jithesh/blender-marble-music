@@ -12,6 +12,7 @@ and end are absolute times in seconds.
 from __future__ import annotations
 
 import bisect
+from collections import deque
 import struct
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional, Sequence
@@ -35,6 +36,10 @@ __all__ = [
 
 class MidiError(ValueError):
     """The data is not a readable Standard MIDI File."""
+
+
+class _Truncated(MidiError):
+    """The data ends inside a variable-length quantity."""
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,7 @@ class MidiData:
     ticks_per_beat: Optional[int]  # None when the file uses SMPTE timing
     smpte: Optional[tuple]  # (frames_per_second, ticks_per_frame) or None
     tracks: list
-    tempo_changes: list  # [(tick, microseconds_per_quarter)] in file order
+    tempo_changes: list  # [(tick, microseconds_per_quarter)] sorted by tick, then track, then file order
     duration: float  # seconds until the last event of the longest track
 
     @property
@@ -117,7 +122,7 @@ def _read_vlq(data: bytes, pos: int, end: int) -> tuple:
     value = 0
     for _ in range(4):
         if pos >= end:
-            raise MidiError("truncated variable-length quantity")
+            raise _Truncated("truncated variable-length quantity")
         byte = data[pos]
         pos += 1
         value = (value << 7) | (byte & 0x7F)
@@ -163,7 +168,10 @@ def _parse_track(data: bytes, start: int, end: int, index: int):
     pos, tick, status, order = start, 0, None, 0
 
     while pos < end:
-        delta, pos = _read_vlq(data, pos, end)
+        try:
+            delta, pos = _read_vlq(data, pos, end)
+        except _Truncated:
+            break
         tick += delta
         if pos >= end:
             break
@@ -173,8 +181,11 @@ def _parse_track(data: bytes, start: int, end: int, index: int):
             if pos + 1 >= end:
                 break
             meta_type = data[pos + 1]
-            length, pos = _read_vlq(data, pos + 2, end)
-            payload = data[pos:pos + length]
+            try:
+                length, pos = _read_vlq(data, pos + 2, end)
+            except _Truncated:
+                break
+            payload = data[pos:min(pos + length, end)]
             pos += length
             if meta_type == 0x2F:  # end of track
                 break
@@ -188,7 +199,10 @@ def _parse_track(data: bytes, start: int, end: int, index: int):
             continue
 
         if byte in (0xF0, 0xF7):  # SysEx (normal or escaped)
-            length, pos = _read_vlq(data, pos + 1, end)
+            try:
+                length, pos = _read_vlq(data, pos + 1, end)
+            except _Truncated:
+                break
             pos += length
             continue
 
@@ -205,8 +219,10 @@ def _parse_track(data: bytes, start: int, end: int, index: int):
         nbytes = _CHANNEL_DATA_LEN[kind]
         if pos + nbytes > end:
             break
-        d1 = data[pos] & 0x7F
-        d2 = data[pos + 1] & 0x7F if nbytes == 2 else 0
+        if any(b & 0x80 for b in data[pos:pos + nbytes]):
+            raise MidiError(f"track {index + 1}: status byte where a data byte was expected (corrupt file)")
+        d1 = data[pos]
+        d2 = data[pos + 1] if nbytes == 2 else 0
         pos += nbytes
         events.append((tick, order, kind, status & 0x0F, d1, d2))
         order += 1
@@ -251,12 +267,12 @@ def _pair_notes(track: Track, events, tempo_map: _TempoMap) -> None:
     notes = []
     for tick, _order, kind, channel, d1, d2 in sorted(events, key=lambda e: (e[0], e[1])):
         if kind == 0x90 and d2 > 0:
-            open_notes.setdefault((channel, d1), []).append((tick, d2))
+            open_notes.setdefault((channel, d1), deque()).append((tick, d2))
             track.channels.add(channel)
         elif kind == 0x80 or (kind == 0x90 and d2 == 0):
             stack = open_notes.get((channel, d1))
             if stack:
-                start_tick, velocity = stack.pop(0)
+                start_tick, velocity = stack.popleft()
                 notes.append((start_tick, tick, d1, velocity, channel))
         elif kind == 0xC0:
             track.programs.setdefault(channel, d1)
@@ -367,7 +383,8 @@ def select_notes(
 
     * keeps notes of the given track indices (all when *tracks* is None),
     * drops General MIDI drums unless *include_drums*,
-    * keeps notes starting in ``[start, end)`` and shifts them so *start* is 0,
+    * keeps notes starting in ``[start, end)`` and shifts them so *start* is 0
+      (*end* of None, or not after *start*, means "until the end"),
     * divides times by *speed* (2.0 plays twice as fast),
     * transposes and drops pitches outside 0..127,
     * merges duplicates of the same pitch struck within *merge_window* seconds
@@ -387,7 +404,7 @@ def select_notes(
         pitch = n.pitch + transpose
         if not 0 <= pitch <= 127:
             continue
-        s = (n.start - start) / speed
+        s = max(0.0, (n.start - start) / speed)
         e = max(s, (n.end - start) / speed)
         picked.append(Note(s, e, pitch, n.velocity, n.channel, n.track))
 
