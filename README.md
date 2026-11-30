@@ -90,6 +90,10 @@ Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS)
 5. Press **Space** to play: audio is synced to the animation.
 6. Press **MP4 Output**, then **Render > Render Animation**.
 
+No MIDI for your song? Convert a recording (a solo piano cover works best) with
+[audio2midi for Marble Music](https://github.com/g-s-jithesh/marble-music-audio2midi):
+`audio2midi song.mp3` writes `song.mid` (add `--melody` for The Ladder).
+
 | Panel | Settings |
 | --- | --- |
 | Song | start/end time, speed, transpose, drum channel |
