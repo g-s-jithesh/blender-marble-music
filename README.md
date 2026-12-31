@@ -1,12 +1,21 @@
 # Marble Music for Blender
 
+[![Blender 4.2 - 5.2](https://img.shields.io/badge/Blender-4.2%20--%205.2-orange?logo=blender&logoColor=white)](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/g-s-jithesh/blender-marble-music?color=blue)](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green.svg)](LICENSE)
+[![YouTube Demos](https://img.shields.io/badge/YouTube-60fps%20Demos-red?logo=youtube&logoColor=white)](https://www.youtube.com/@MenaceCreator)
+
 Turn any MIDI file into a marble-music animation. Marbles fly on exact
 ballistic arcs and strike glowing xylophone keys at the precise moment of
 every note (or a single marble bounces all the way down a ladder of
 platforms), and a built-in mallet synthesizer renders a matching audio track,
 so you can render a finished video straight away.
 
-![Four layouts and marble modes](docs/preview_grid.png)
+**[Download v1.2.0 (.zip)](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)** · **[10-Second Tutorial & 60fps Demos](https://www.youtube.com/@MenaceCreator)** · **[Have an MP3? Free Audio-to-MIDI Colab](https://github.com/g-s-jithesh/marble-music-audio2midi)**
+
+![Marble Music live demo: The Ladder and The Track (Glass Keys)](docs/demo_preview.gif)
+
+> **Free & open-source (zero external dependencies).** If Marble Music saved you hours of keyframing, dropping a **Star** at the top right helps other Blender artists find it!
 
 ## Features
 
@@ -35,6 +44,8 @@ so you can render a finished video straight away.
 
 Pick a **Style** at the top of the panel; it applies sensible settings for that
 look, which you can then tweak.
+
+![Four layouts and marble modes](docs/preview_grid.png)
 
 | Style | Look |
 | --- | --- |
