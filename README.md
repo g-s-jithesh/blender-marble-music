@@ -11,7 +11,7 @@ every note (or a single marble bounces all the way down a ladder of
 platforms), and a built-in mallet synthesizer renders a matching audio track,
 so you can render a finished video straight away.
 
-**[Download v1.2.0 (.zip)](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)** · **[10-Second Tutorial & 60fps Demos](https://www.youtube.com/@MenaceCreator)** · **[Have an MP3? Free Audio-to-MIDI Colab](https://github.com/g-s-jithesh/marble-music-audio2midi)**
+**[Download v1.3.0 (.zip)](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)** · **[10-Second Tutorial & 60fps Demos](https://www.youtube.com/@MenaceCreator)** · **[Have an MP3? Free Audio-to-MIDI Colab](https://github.com/g-s-jithesh/marble-music-audio2midi)**
 
 ![Marble Music live demo: The Ladder and The Track (Glass Keys)](docs/demo_preview.gif)
 
@@ -51,7 +51,7 @@ look, which you can then tweak.
 | --- | --- |
 | **Classic Marimba** | Rainbow marimba (or xylophone row, arc, spiral) with brass resonators; pipes, cannon, marble rain or bounce chains |
 | **The Track (Glass Keys)** | A straight row of thin smoked-glass plates cantilevered from a wall on dark metal pins, across the lower-middle third of a frontal frame. Marbles drop in from above the frame (or hop along the row) and bounce away from the wall |
-| **The Ladder (One Marble)** | One marble plays the whole song. It bounces down a ladder of glowing platforms, one per note, each placed exactly where the marble lands, and the camera follows it down. **Zigzag Ladder** alternates left and right rungs; **Switchback Stairs** skips down a staircase and turns back at the sides |
+| **The Ladder (One Marble)** | One marble plays the whole song. It bounces down a ladder of glowing platforms, one per note, each placed exactly where the marble lands, and the camera follows it down. **Zigzag Ladder** alternates left and right rungs; **Switchback Stairs** skips down a staircase and turns back at the sides; **One-Way Stairs** descends continuously left-to-right without turning back (great for leaving open upper canvas space) |
 
 ![The Track (Glass Keys)](docs/preview_glass_keys.png)
 
@@ -83,9 +83,9 @@ a bigger marble needs slower notes to zigzag.
 
 Requires Blender 4.2 or newer (tested on 4.2 LTS, 4.3, 4.4, 4.5 LTS and 5.2 LTS).
 
-1. Download `marble_music-1.2.0.zip` from the
+1. Download `marble_music-1.3.0.zip` from the
    [latest release](https://github.com/g-s-jithesh/blender-marble-music/releases/latest)
-   (also in [`release/`](release/marble_music-1.2.0.zip), or build it with
+   (also in [`release/`](release/marble_music-1.3.0.zip), or build it with
    `python tools/build_extension.py`).
 2. In Blender: **Edit > Preferences > Get Extensions**, open the **v** menu
    (top right), choose **Install from Disk...** and pick the zip.
@@ -140,7 +140,7 @@ pip install bpy==5.2.2 numpy pytest mido   # bpy 5.2 needs Python 3.13
 python -m pytest tests -q                  # ~1,300 unit, fuzz and headless Blender tests
 python tools/render_preview.py renders --layout ARC --mode CANNON --times 6
 python tools/render_clip.py ladder.mp4 --style LADDER --seconds 6   # short MP4 with sound (needs ffmpeg)
-python tools/build_extension.py            # -> dist/marble_music-1.2.0.zip
+python tools/build_extension.py            # -> dist/marble_music-1.3.0.zip
 ```
 
 The planning code (`midi`, `layout`, `physics`, `ladder`, `styles`, `synth`, `demo`) is pure

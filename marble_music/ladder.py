@@ -35,7 +35,7 @@ from typing import Optional
 
 from .physics import Arc
 
-SHAPES = ("ZIGZAG", "STAIRS")
+SHAPES = ("ZIGZAG", "STAIRS", "ONE_WAY_STAIRS")
 TILT_LIMIT = 70.0  # degrees: anything steeper would be a wall, not a platform
 REFERENCE_RADIUS = 0.03  # speeds and distances in LadderParams are given for a marble this size
 FALL_WARNING = 1000.0  # warn when one fall between two notes is longer than this many marble radii
@@ -385,6 +385,8 @@ class _Planner:
         if p.shape == "ZIGZAG" and can_turn:
             want, dx_target = -side, max(self.min_step, min(p.step, turn_reach))
             drop_target = p.drop * g * dt * dt
+        elif p.shape == "ONE_WAY_STAIRS":
+            want, dx_target, drop_target = 1.0, run, natural
         else:
             want, dx_target, drop_target = side, run, natural
             if can_turn and p.column > 0.0 and abs(pos[0]) > p.column:
@@ -451,11 +453,11 @@ class _Planner:
                                  + 2.0 * ((drop - drop_target) / max(drop_target, 0.03 * self.k)) ** 2
                                  + 4.0 * (e - self.e_pref) ** 2 + 2.0 * flat
                                  + (0.0 if n[1] >= self.soft_tilt else 2.0 + 6.0 * (self.soft_tilt - n[1]))
-                                 + (0.0 if sd == want else 1.0)
+                                 + (0.0 if sd == want else (4.0 if p.shape == "ONE_WAY_STAIRS" else 1.0))
                                  + 0.5 * (max(0.0, speed - self.max_speed) / self.k) ** 2
                                  + 6.0 * max(0.0, (need - abs(v_out[0])) / need) ** 2
                                  + blocked_way[sd])
-                        if p.column > 0.0 and can_turn:  # runs that cannot turn must run on
+                        if p.shape != "ONE_WAY_STAIRS" and p.column > 0.0 and can_turn:  # runs that cannot turn must run on
                             score += min(4.0, max(0.0, abs(nxt[0]) - p.column) / p.column)
                     out.append((score, sd, v_out, n, e, nxt))
         out.sort(key=lambda c: c[0])
@@ -476,7 +478,8 @@ class _Planner:
         height = _entry(groups, p, self.min_step, self.k)
         fall = math.sqrt(2.0 * height / g)
         world.push_path(sample_arc((0.0, height), (0.0, 0.0), fall, g, self.spacing))
-        start = ((0.0, 0.0), (0.0, -g * fall), -1.0)  # position, arriving velocity, last sideways direction
+        initial_side = 1.0 if p.shape == "ONE_WAY_STAIRS" else -1.0
+        start = ((0.0, 0.0), (0.0, -g * fall), initial_side)  # position, arriving velocity, last sideways direction
         levels = []  # per bounce: [state, dt, candidates, next index, (choice, next state), forced]
         budget = 20 * len(groups) + 200  # backtracking steps
         frontier = 0
@@ -566,7 +569,7 @@ def plan_ladder(notes, params: Optional[LadderParams] = None, progress=None) -> 
         warnings.append(f"Long rests make the marble fall a long way (up to {longest:.0f} m between two notes): "
                         "trim them with Start / End or a faster Speed")
     xs = [b.position[0] for b in bounces]
-    if p.column > 0.0 and max(xs) - min(xs) > 20.0 * p.column:
+    if p.shape != "ONE_WAY_STAIRS" and p.column > 0.0 and max(xs) - min(xs) > 20.0 * p.column:
         warnings.append(f"Fast passages make the marble skip {max(xs) - min(xs):.0f} m sideways (it needs "
                         "slower notes to turn around): a slower Speed keeps it a ladder")
     return LadderPlan(bounces, arcs, p, warnings)

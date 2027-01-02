@@ -163,6 +163,16 @@ def test_stairs_turn_back_inside_their_column(plans):
     assert 10 <= turns <= 60
 
 
+def test_one_way_stairs_descend_left_to_right_without_turning_back(plans):
+    plan = plans["bach", "ONE_WAY_STAIRS"]
+    xs = [b.position[0] for b in plan.bounces]
+    zs = [b.position[1] for b in plan.bounces]
+    assert all(b > a for a, b in zip(xs, xs[1:]))  # strictly left-to-right (+X)
+    assert xs[-1] > plan.params.column * 5.0  # never turns back at the column edge
+    assert zs[-1] < -5.0  # genuinely descends
+    assert plan.warnings == []
+
+
 def test_fast_runs_skip_sideways_at_a_steady_pace(plans):
     for shape in ladder.SHAPES:
         plan = plans["trill", shape]

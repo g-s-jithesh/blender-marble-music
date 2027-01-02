@@ -151,7 +151,7 @@ def test_wall_and_rods_sit_behind_the_marble(built):
     assert max(ys) <= wall_y + 1e-6
 
 
-@pytest.mark.parametrize("shape", ["ZIGZAG", "STAIRS"])
+@pytest.mark.parametrize("shape", ["ZIGZAG", "STAIRS", "ONE_WAY_STAIRS"])
 @pytest.mark.parametrize("resolution", [(1920, 1080), (1080, 1920)])
 def test_shapes_and_portrait(shape, resolution):
     scene, s = ladder_scene(f"ladder {shape} {resolution}", resolution, ladder_shape=shape,

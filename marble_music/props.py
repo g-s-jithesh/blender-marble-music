@@ -50,6 +50,8 @@ LADDER_SHAPES = [
     ("ZIGZAG", "Zigzag Ladder", "Platforms alternate left and right, so the marble zigzags straight down "
                                 "(fast runs skip sideways instead: turning needs time)"),
     ("STAIRS", "Switchback Stairs", "The marble skips down a staircase and turns back at the sides"),
+    ("ONE_WAY_STAIRS", "One-Way Stairs", "The marble bounces continuously down a one-way left-to-right "
+                                         "staircase without turning back, leaving open space above"),
 ]
 FPS = [
     ("60", "60 fps", "Smooth fast marbles"),

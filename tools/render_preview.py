@@ -2,7 +2,7 @@
 
 Usage:
     python tools/render_preview.py OUT_DIR [--style CLASSIC|GLASS_KEYS|LADDER] [--mode PIPES] [--layout PIANO]
-        [--shape ZIGZAG|STAIRS] [--ball CHROME] [--times 6 9.5] [--res 960 540] [--samples 16]
+        [--shape ZIGZAG|STAIRS|ONE_WAY_STAIRS] [--ball CHROME] [--times 6 9.5] [--res 960 540] [--samples 16]
         [--engine EEVEE|CYCLES] [--bars 6]
 
 ``--times`` are seconds of song time.
